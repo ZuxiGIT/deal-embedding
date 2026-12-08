@@ -1,6 +1,9 @@
 import { UiParser } from '../deal-compiler/dealui/parser';
 import { Call } from '../deal-compiler/dealui/model';
 
+/** A valid parse that does not supply the root shape required by the edit. */
+export class FragmentRootError extends Error {}
+
 /** Compiler-parsed source editing mechanisms; no generation or recovery policy. */
 export class FragmentRegions {
   private constructor() {}
@@ -10,18 +13,18 @@ export class FragmentRegions {
     const module = UiParser.parseViews('experience.dealui', source);
     const roots = module.views.filter(view => view.root);
     if (roots.length !== 1) {
-      throw new Error('Expected one root view');
+      throw new FragmentRootError('Expected one root view');
     }
     const root = roots[0];
     if (root.nodes.length !== 1 || !(root.nodes[0] instanceof Call)) {
-      throw new Error('Expected one root view call');
+      throw new FragmentRootError('Expected one root view call');
     }
     const call = root.nodes[0] as Call;
     const block = call.childBlock;
     if (block === null) {
       const pack = module.imports.find(item => item.specifier === './platform.dealui-pack');
       if (pack === undefined) {
-        throw new Error('Missing UI pack import');
+        throw new FragmentRootError('Missing UI pack import');
       }
       const start = FragmentRegions.offset(source, call.span.line, call.span.column);
       const end = FragmentRegions.offset(source, call.span.endLine, call.span.endColumn) + 1;

@@ -1,7 +1,7 @@
 "use strict";
 // OHOS-only administration linkage. Factories and their ABI inventory are immutable
 // inputs; every invocation evaluates its own CommonJS graph, including the runtime.
-globalThis.createOhosGeneration = function(factories, entryId, declarations, work, config, send, issue, unsupported) {
+globalThis.createOhosGeneration = function(factories, entryId, declarations, work, config, send, issue, unsupported, appendViewNodes) {
   const cache = new Map(), contexts = new Map();
   const contextType = '@$external/embedding/GenerationContext';
   const wireType = '@$external/embedding/WireType';
@@ -54,6 +54,14 @@ globalThis.createOhosGeneration = function(factories, entryId, declarations, wor
       capabilityDeclarations: async value => declare(plain(catalogueType, value))
     },
     'embedding/construction-identity': {issue: async () => await issue()},
+    'embedding/fragment-syntax': {appendViewNodes: async input => {
+      if (typeof input !== 'string') fail('BAD_REQUEST', 'Invalid appendViewNodes argument');
+      let value;
+      try { value = await appendViewNodes(input); }
+      catch (error) { fail(error.code, error.message); }
+      if (typeof value !== 'string') fail('BAD_RESPONSE', 'Invalid appendViewNodes result');
+      return value;
+    }},
     'embedding/inference': {dispatch: async request => {
       let value;
       try { value = await send(plain('@$external/embedding/inference/Request', request)); }

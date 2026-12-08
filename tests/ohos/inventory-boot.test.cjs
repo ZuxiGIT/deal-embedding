@@ -296,25 +296,76 @@ test('candidate publication requires explicit opt-in and ordinary production pac
 });
 console.log('Retained inventory/header boot stage: ' + stage);
 
-// Production bridge + actual freshly emitted generation factories + production ArkTS
-// handler. The only stub here is the injected transport and host identity service.
+// Production bridge + emitted generation factories + actual ArkTS handler and
+// task entry body. Native/SDK scheduling and identity/inference are host doubles.
 const { deal: candidateCompiler } = require('../../tools/ohos/compiler.cjs');
 const { transpileSource } = require(path.join(candidateCompiler, 'arkts/host-loader.cjs'));
 const handlerPath = path.join(__dirname, '../../ohos/embedding/src/main/ets/GenerationTransport.ets');
-const handlerModule = { exports: {} };
-vm.compileFunction(transpileSource(fs.readFileSync(handlerPath, 'utf8'), handlerPath), ['module','exports'])(handlerModule, handlerModule.exports);
-const { GenerationHandler, GenerationTransportFailure } = handlerModule.exports;
+// Load the actual synchronized compiler copy used by the HAR, not a parser
+// substitute. This test-only loader never enters the shipped library.
+const etsRoot = path.dirname(handlerPath);
+const loaded = new Map();
+// SDK taskpool double: submission never invokes the callable. Tests explicitly
+// run pending jobs and can independently fail submission or worker execution.
+const background = [];
+let submittingFailure;
+let inBackground = false;
+const pool = {execute(fn, ...args) {
+  if (submittingFailure) throw submittingFailure;
+  return new Promise((resolve,reject)=>background.push({fn,args,resolve,reject}));
+}};
+function runBackground(index=0) {
+  const [job]=background.splice(index,1);
+  assert.ok(job);
+  inBackground=true;
+  try { job.resolve(job.fn(...job.args)); }
+  catch(error) { job.reject(error); }
+  finally { inBackground=false; }
+}
+function loadEts(file) {
+  if (loaded.has(file)) return loaded.get(file).exports;
+  assert.ok(file.startsWith(etsRoot + path.sep));
+  const mod = {exports:{}}; loaded.set(file,mod);
+  let source=fs.readFileSync(file,'utf8');
+  if (file.endsWith('/AppendViewNodesTask.ets')) {
+    assert.match(source,/^@Concurrent\nexport function appendViewNodesTask\(/m);
+    // Host TS erasure does not implement the ArkTS function decorator.
+    source=source.replace(/^@Concurrent\n/m,'');
+  }
+  vm.compileFunction(transpileSource(source,file), ['module','exports','require'])(mod,mod.exports,
+    name => name==='@ohos.taskpool' ? {default:pool} : loadEts(path.resolve(path.dirname(file),name + '.ets')));
+  return mod.exports;
+}
+const { GenerationHandler, GenerationTransportFailure } = loadEts(handlerPath);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const frozenConfig = {target:'screen', clockIntervalMs:1000, clockToleranceMs:1500};
 const contract = {module:'host/example', description:'Read labels', version:1, functions:[{
   name:'readLabels',description:'Read labels',parameters:[{name:'query',type:wire('string')}],
   result:{...wire('array'),element:wire('string')}
 }]};
-function generationHarness(injectedContracts = true) {
+function generationHarness(injectedContracts = true, probe = null) {
   const calls = [], events = [], replies = [], results = [];
   const h = harness(c => {
     const init = c.protocolInitialize;
     c.protocolInitialize = (f, e, input) => init(f,e,{...input,contracts:injectedContracts ? [contract] : input.contracts});
+    if (probe) {
+      // Test-only entry driver, using the actual graph, ABI and scoped bridge.
+      // The real writer cannot reach append until describe/check are available.
+      const create = c.createOhosGeneration;
+      c.createOhosGeneration = (factories, entry, ...args) => {
+        const scoped = {...factories, 'append-probe.js':probe.factory(c)};
+        scoped[entry] = (require,module,exports,process,console) => {
+          factories[entry](require,module,exports,process,console);
+          module.exports = {...module.exports, generate:{$f:async input => {
+            const syntax = require('./append-probe');
+            const value = await syntax.append.$f(probe.inputs.get(input.intent));
+            probe.values.push(value);
+            throw {code:'PROBE_COMPLETE',message:'Isolated mechanism only'};
+          }}};
+        };
+        return create(scoped,entry,...args);
+      };
+    }
     c.__mechanism = (fn,args) => JSON.stringify(fn === 'refresh' ? {ok:true,value:[]} : {ok:false,code:'UNSUPPORTED_MECHANISM',message:fn});
   });
   h.boot();
@@ -337,13 +388,14 @@ function generationHarness(injectedContracts = true) {
     const settled = promise.then(value => ({value}), error => ({code:error.code||error.name,message:error.message}));
     results.push(settled); return settled;
   }
-  async function pump({deliver=true}={}) {
+  async function pump({deliver=true, runTasks=true}={}) {
     await tick(); c.__bridgeTake(); await tick();
     for (;;) {
       const event = c.__generationTake(); if (event===null) break;
       events.push(plain(event));
       if(event.kind==='dispatch') handler.handle(event.owner,event.ticket,event.json);
     }
+    if (runTasks) while (background.length) runBackground();
     await tick();
     if(deliver) for(const reply of replies.splice(0)) c.__generationDeliver(reply.owner,reply.ticket,reply.json);
     await tick();
@@ -353,7 +405,7 @@ function generationHarness(injectedContracts = true) {
     assert.equal(calls.length,count);
   }
   const whole = {content:'{"classification":"whole","reason":"Explicit drawing"}',finish:'stop',refusal:''};
-  return {h,c,calls,events,replies,results,request,generate,pump,until,whole,invoke};
+  return {h,c,calls,events,replies,results,request,generate,pump,until,whole,invoke,handler};
 }
 
 test('consumed Request (injected nonempty catalogue downstream control) reaches compiled classification then a genuine zero-check refusal', async () => {
@@ -480,4 +532,199 @@ test('actual handler rejects extra/inherited response fields, correlates malform
   await g.until(1); assert.match(g.calls[0].request.input,/FROZEN CONTRACTS \(data\)\n\[\]\nCOMPILER PROVIDER DECLARATIONS\n/);
   g.calls[0].resolve(g.whole); await g.until(2); g.calls[1].resolve({content:'',finish:'stop',refusal:''});
   await g.pump(); await g.pump(); assert.equal((await result).code,'CANDIDATE_REJECTED');
+});
+
+// Compile only an isolated invocation fixture against the real declaration;
+// production generation is tested separately above, with describe still absent.
+const fragmentModule = 'embedding/fragment-syntax';
+const {compileBundle} = require('../../tools/ohos/native-packaging.cjs');
+const probeStage = fs.mkdtempSync('/tmp/opencode/embedding-append-probe-');
+fs.mkdirSync(path.join(probeStage,'project/src'),{recursive:true});
+fs.copyFileSync(path.join(__dirname,'../../core/host/fragment-syntax.d.deal'),path.join(probeStage,'project/src/fragment-syntax.d.deal'));
+fs.writeFileSync(path.join(probeStage,'project/deal.json'),JSON.stringify({languageVersion:'1.6',backend:'js',moduleRoots:['src'],externals:{[fragmentModule]:{declaration:'src/fragment-syntax.d.deal'}}}));
+fs.writeFileSync(path.join(probeStage,'project/src/append-probe.deal'), 'import * as syntax from "embedding/fragment-syntax";\nexport async function append(input: string): Promise<string> { return await syntax.appendViewNodes(input); }\nexport function main(): void { return; }\n');
+const probeBundle = compileBundle(path.join(probeStage,'project'),'append-probe',probeStage);
+assert.equal(probeBundle.hosts[fragmentModule], inventory.bundles.generation.hosts[fragmentModule]);
+const probeSource = fs.readFileSync(path.join(probeStage,'append-probe/assets/append-probe.js'),'utf8');
+function appendProbe() {
+  return {values:[], inputs:new Map(), factory:c=>vm.runInContext('(function(require,module,exports,process,console){\n'+probeSource+'\n})',c)};
+}
+const ordinary = '// 😀 preserved\r\nimport * as ui from "./platform.dealui-pack";\r\n// @ui-root\r\nexport view Main(): View { ui.Column() {ui.Text(text: "} 😀")} }\r\n// trailing comment }';
+const delegated = '// 😀 preserved\r\nimport * as widgets from "./platform.dealui-pack";\r\nexport view Panel(): View { widgets.Column() {} }\r\n// @ui-root\r\nexport view Main(): View { Panel() }\r\n// after';
+const nodes = 'ui.Text(text: "Missing generic need")\n';
+const carrier = (source, nodes) => JSON.stringify({source,nodes});
+function appendOwner(g, probe, name, input) {
+  probe.inputs.set('Draw '+name,input);
+  const id=g.request(name);
+  return {id,result:g.generate(id)};
+}
+function appendEvents(g) {
+  return g.events.filter(e=>e.kind==='dispatch' && JSON.parse(e.json).module===fragmentModule);
+}
+async function appendQueued(g,count,runTasks=true) {
+  for(let i=0;i<16 && appendEvents(g).length<count;i++) {
+    await g.pump({deliver:false,runTasks});
+    if (appendEvents(g).length<count) {
+      for(const reply of g.replies.splice(0)) g.c.__generationDeliver(reply.owner,reply.ticket,reply.json);
+    }
+  }
+  assert.equal(appendEvents(g).length,count);
+}
+function javaAppend(inputs) {
+  const cp=process.env.DEAL_APPEND_JVM_CLASSPATH;
+  assert.ok(cp,'Set external pinned JVM oracle classpath');
+  const result=spawnSync('java',['-cp',cp,'FragmentMechanisms','serve'],{encoding:'utf8',timeout:30000,
+    input:inputs.map(input=>JSON.stringify({function:'appendViewNodes',input})).join('\n')+'\n'});
+  assert.equal(result.status,0,result.stderr);
+  return result.stdout.trimEnd().split('\n').map(JSON.parse);
+}
+
+test('append mechanism: actual scoped bridge, emitted ABI and parser preserve ordinary/delegated and UTF-16 source units', async () => {
+  const inputs=[carrier(ordinary,nodes),carrier(delegated,'widgets.Text(text: "Missing")\n'),
+    carrier(ordinary+' é 𐐷 \ud800\u0000', '/* 😀 } */ '+nodes),carrier(ordinary,'')];
+  const oracle=javaAppend(inputs);
+  assert.ok(oracle.every(r=>r.ok));
+  const probe=appendProbe(),g=generationHarness(false,probe);
+  const owners=inputs.map((input,i)=>appendOwner(g,probe,'append-'+i,input));
+  await appendQueued(g,inputs.length);
+  const events=appendEvents(g);
+  assert.deepEqual(events.map(e=>JSON.parse(e.json).args),inputs.map(input=>[input]));
+  assert.ok(events.every(e=>JSON.parse(e.json).function==='appendViewNodes' && e.ticket==='2'));
+  assert.equal(new Set(events.map(e=>e.owner)).size,inputs.length);
+  const replies=g.replies.splice(0);
+  assert.equal(replies.length,inputs.length);
+  for(const reply of replies.reverse()) {
+    const index=events.findIndex(e=>e.owner===reply.owner && e.ticket===reply.ticket);
+    assert.ok(index>=0); assert.deepEqual(JSON.parse(reply.json),oracle[index]);
+    g.c.__generationDeliver(reply.owner,reply.ticket,reply.json);
+    g.c.__generationDeliver(reply.owner,reply.ticket,reply.json);
+  }
+  await tick(); await g.pump();
+  assert.deepEqual(probe.values,oracle.map(r=>r.value).reverse());
+  for(const owner of owners) assert.equal((await owner.result).code,'PROBE_COMPLETE');
+  assert.equal(g.calls.length,0);
+  assert.deepEqual(plain(g.h.call('saved')),[]);
+});
+
+test('append mechanism: source failures remain classified and invalid transport never authorizes repair', async () => {
+  const badSource=[carrier('export view Main(): View {}',nodes),carrier(ordinary+'\n/*',nodes),
+    carrier(ordinary,'ui.Text(\n'),carrier('// @ui-root\nexport view Main(): View { Panel() }',nodes)];
+  assert.ok(javaAppend(badSource).every(r=>!r.ok));
+  const invalid=['{','null','[]','{"source":"","nodes":null}','{"source":"","nodes":"","extra":""}',
+    '{"source":"","source":"","nodes":""}','{"source":"","\\u0073ource":"","nodes":""}','{"source":"","nodes":{}}'];
+  const probe=appendProbe(),g=generationHarness(false,probe);
+  const inputs=[...badSource,...invalid];
+  // The portable capability transport admits eight pending calls. Run small
+  // batches without bypassing that bound or changing the owner ledger.
+  for(let start=0;start<inputs.length;start+=4) {
+    const batch=inputs.slice(start,start+4);
+    const owners=batch.map((input,i)=>appendOwner(g,probe,'invalid-'+(start+i),input));
+    await appendQueued(g,start+batch.length); await g.pump(); await g.pump();
+    for(let i=0;i<owners.length;i++) assert.equal((await owners[i].result).code,start+i<badSource.length?'FRAGMENT_SYNTAX':'BAD_REQUEST');
+  }
+  assert.deepEqual(probe.values,[]); assert.equal(g.calls.length,0);
+});
+
+test('append mechanism: retired queued reply and wrong ticket cannot settle another owner', async () => {
+  const probe=appendProbe(),g=generationHarness(false,probe);
+  const a=appendOwner(g,probe,'cancelled',carrier(ordinary,nodes));
+  const b=appendOwner(g,probe,'live',carrier(delegated,'widgets.Text(text: "Missing")\n'));
+  await appendQueued(g,2);
+  const [first,second]=g.replies.splice(0);
+  assert.equal(g.invoke('cancel',[a.id]).ok,true);
+  assert.equal((await a.result).code,'CANCELLED');
+  g.c.__generationDeliver(first.owner,first.ticket,first.json);
+  g.c.__generationDeliver(second.owner,'999',first.json);
+  await tick(); assert.deepEqual(probe.values,[]);
+  g.c.__generationDeliver(second.owner,second.ticket,second.json);
+  await tick(); await g.pump(); assert.equal((await b.result).code,'PROBE_COMPLETE');
+  assert.deepEqual(probe.values,[JSON.parse(second.json).value]);
+  assert.equal(g.calls.length,0);
+});
+
+test('append mechanism: handler rejects invalid arity, wrong origin/module, oversized input and internal parser failures', async () => {
+  const replies=[];
+  const handler=new GenerationHandler({async dispatch(){throw Error('Unexpected inference');}},()=> 'issued',
+    (owner,ticket,json)=>{replies.push({owner,ticket,...JSON.parse(json)});return false;});
+  const op={owner:'g1',ticket:'2',module:fragmentModule,function:'appendViewNodes',args:[carrier(ordinary,nodes)]};
+  for(const [override,code] of [[{args:[]},'BAD_REQUEST'],[{args:[null]},'BAD_REQUEST'],[{args:[{},'']},'BAD_REQUEST'],
+    [{owner:'g2'},'BAD_REQUEST'],[{ticket:'3'},'BAD_REQUEST'],[{module:'embedding'},'UNSUPPORTED_MECHANISM'],
+    [{function:'describe'},'UNSUPPORTED_MECHANISM'],[{args:['x'.repeat(512*1024)]},'LIMIT']]) {
+    await handler.handle('g1','2',JSON.stringify({...op,...override}));
+    const reply=replies.pop();assert.equal(reply.owner,'g1');assert.equal(reply.ticket,'2');assert.equal(reply.error.code,code);
+  }
+  const {FragmentRegions}=loadEts(path.join(etsRoot,'syntax/FragmentRegions.ets'));
+  const append=FragmentRegions.appendViewNodes;
+  try {
+    FragmentRegions.appendViewNodes=()=>{throw Error('Unexpected internal error');};
+    const pending=handler.handle('g1','2',JSON.stringify(op));
+    assert.equal(background.length,1); assert.deepEqual(replies,[]);
+    runBackground(); await pending; assert.equal(replies.pop().error.code,'HOST_FAILED');
+  } finally {FragmentRegions.appendViewNodes=append;}
+});
+
+test('append mechanism: non-string successful native completion is rejected, never null success', async () => {
+  const probe=appendProbe(),g=generationHarness(false,probe);
+  const a=appendOwner(g,probe,'bad-reply',carrier(ordinary,nodes));
+  await appendQueued(g,1); const reply=g.replies.pop();
+  g.c.__generationDeliver(reply.owner,reply.ticket,JSON.stringify({ok:true,value:null}));
+  await tick();await g.pump();assert.equal((await a.result).code,'BAD_RESPONSE');
+  assert.deepEqual(probe.values,[]);
+});
+
+test('append background: no inline parse, pending cancellation and reverse task completion', async () => {
+  const {FragmentRegions}=loadEts(path.join(etsRoot,'syntax/FragmentRegions.ets'));
+  const append=FragmentRegions.appendViewNodes;
+  const parses=[];
+  try {
+    FragmentRegions.appendViewNodes=(source,nodes)=>{
+      assert.equal(inBackground,true,'Parser ran on caller lane');
+      parses.push(source);
+      return append(source,nodes);
+    };
+    const probe=appendProbe(),g=generationHarness(false,probe);
+    const a=appendOwner(g,probe,'pending-cancel',carrier(ordinary,nodes));
+    const b=appendOwner(g,probe,'pending-live',carrier(delegated,'widgets.Text(text: "Missing")\n'));
+    await appendQueued(g,2,false);
+    assert.equal(background.length,2);
+    assert.deepEqual(parses,[]); assert.deepEqual(g.replies,[]);
+    assert.equal(g.invoke('cancel',[a.id]).ok,true);
+    assert.equal((await a.result).code,'CANCELLED');
+    // Finish the live owner first, while the cancelled task remains pending.
+    runBackground(1); await tick();
+    const live=g.replies.pop(); assert.ok(live); assert.equal(live.owner,appendEvents(g)[1].owner);
+    g.c.__generationDeliver(live.owner,live.ticket,live.json);
+    await g.pump({runTasks:false}); assert.equal((await b.result).code,'PROBE_COMPLETE');
+    runBackground(); await tick();
+    const late=g.replies.pop(); assert.ok(late); assert.equal(late.owner,appendEvents(g)[0].owner);
+    g.c.__generationDeliver(late.owner,late.ticket,late.json);
+    await tick(); assert.deepEqual(probe.values,[JSON.parse(live.json).value]);
+    assert.deepEqual(parses,[delegated,ordinary]); assert.equal(background.length,0);
+  } finally { FragmentRegions.appendViewNodes=append; while(background.length) runBackground(); }
+});
+
+test('append background: bounded physical backlog, submission/rejection and result validation release capacity', async () => {
+  const replies=[];
+  const handler=new GenerationHandler({async dispatch(){throw Error('Unexpected inference');}},()=> 'issued',
+    (owner,ticket,json)=>{replies.push({owner,ticket,...JSON.parse(json)});return false;});
+  const handle=(ticket)=>handler.handle('g1',ticket,JSON.stringify({owner:'g1',ticket,module:fragmentModule,
+    function:'appendViewNodes',args:[carrier(ordinary,nodes)]}));
+  try {
+    const pending=Array.from({length:8},(_,i)=>handle(String(i+1)));
+    assert.equal(background.length,8); assert.deepEqual(replies,[]);
+    await handle('9'); assert.equal(replies.pop().error.code,'LIMIT'); assert.equal(background.length,8);
+    // A rejected worker frees one physical slot; retirement of native owners
+    // (deliver returns false) cannot by itself make more slots available.
+    background.shift().reject(Error('Worker unavailable')); await pending[0];
+    assert.equal(replies.pop().error.code,'HOST_FAILED');
+    submittingFailure=Error('Serialization failed'); await handle('10');
+    assert.equal(replies.pop().error.code,'HOST_FAILED'); submittingFailure=undefined;
+    const malformed=handle('11'); assert.equal(background.length,8);
+    background.pop().resolve(['OK',null]); await malformed;
+    assert.equal(replies.pop().error.code,'BAD_RESPONSE');
+    const next=handle('12'); assert.equal(background.length,8);
+    runBackground(7); await next; assert.equal(replies.pop().ok,true);
+    while(background.length) runBackground(); await Promise.all(pending);
+    assert.equal(replies.length,7); assert.ok(replies.every(r=>r.ok));
+  } finally { submittingFailure=undefined; while(background.length) runBackground(); }
 });

@@ -140,7 +140,8 @@ const char* BRIDGE_JS = R"JS(
       const run = createOhosGeneration(generationFactories, generationEntry, generationDeclarations, work, settings,
         request => mechanism('embedding/inference', 'dispatch', [request]),
         () => mechanism('embedding/construction-identity', 'issue', []),
-        message => finish(owner, failure('UNSUPPORTED_MECHANISM', message)));
+        message => finish(owner, failure('UNSUPPORTED_MECHANISM', message)),
+        input => mechanism('embedding/fragment-syntax', 'appendViewNodes', [input]));
       return run();
     }).then(result => {
       if (!owner.live) return;

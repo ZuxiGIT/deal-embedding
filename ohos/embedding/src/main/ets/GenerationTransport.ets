@@ -1,3 +1,6 @@
+import taskpool from '@ohos.taskpool';
+import { appendViewNodesTask } from './syntax/AppendViewNodesTask';
+
 // The compiler owns stage selection, ask accounting and repair policy.
 export interface GenerationDispatch {
   operation: string;
@@ -41,6 +44,11 @@ interface GenerationFailureWire {
   message: string;
 }
 
+interface AppendViewNodesInput {
+  source: string;
+  nodes: string;
+}
+
 interface GenerationOp {
   owner: string;
   ticket: string;
@@ -49,13 +57,16 @@ interface GenerationOp {
   args: Object[];
 }
 
-// Native owns tickets through dispatch and settlement. This handler holds no
-// per-generation state: a completion uses only its captured owner/ticket.
+// Native owns tickets through dispatch and settlement. The handler keeps only
+// a physical task count; each completion uses its captured owner/ticket.
 export class GenerationHandler {
   private readonly transport: GenerationTransport;
   private readonly issue: () => string;
   private readonly deliver: (owner: string, ticket: string, json: string) => boolean;
   private static readonly MAX_WIRE_UNITS: number = 512 * 1024;
+  // Bound physical tasks even when cancellation retires their native tickets.
+  private static readonly MAX_APPEND_TASKS: number = 8;
+  private appendTasks: number = 0;
 
   constructor(transport: GenerationTransport, issue: () => string,
     deliver: (owner: string, ticket: string, json: string) => boolean) {
@@ -93,6 +104,14 @@ export class GenerationHandler {
         if (reply.length > GenerationHandler.MAX_WIRE_UNITS) {
           throw new GenerationTransportFailure('LIMIT', 'Generation response exceeds transport bound');
         }
+      } else if (op.module === 'embedding/fragment-syntax' && op.function === 'appendViewNodes') {
+        fallbackCode = 'HOST_FAILED';
+        const input: AppendViewNodesInput = this.appendInput(op.args);
+        const value: string = await this.appendViewNodes(input);
+        reply = JSON.stringify({ ok: true, value: value });
+        if (reply.length > GenerationHandler.MAX_WIRE_UNITS) {
+          throw new GenerationTransportFailure('LIMIT', 'Generation response exceeds transport bound');
+        }
       } else {
         throw new GenerationTransportFailure('UNSUPPORTED_MECHANISM', 'Unissued generation mechanism');
       }
@@ -105,6 +124,73 @@ export class GenerationHandler {
       reply = JSON.stringify({ ok: false, error: failure });
     }
     this.deliver(owner, ticket, reply);
+  }
+
+  private appendInput(args: Object[]): AppendViewNodesInput {
+    if (args.length !== 1 || typeof args[0] !== 'string') {
+      throw new GenerationTransportFailure('BAD_REQUEST', 'Expected one appendViewNodes JSON string');
+    }
+    const json: string = args[0] as string;
+    const invalid: string = 'Expected appendViewNodes source and nodes strings';
+    // JSON.parse collapses duplicate keys. Count member separators outside
+    // strings before parsing; this carrier is a single flat object.
+    let quoted: boolean = false;
+    let members: number = 0;
+    let open: number = 0;
+    for (let i: number = 0; i < json.length; i++) {
+      const unit: string = json.charAt(i);
+      if (unit === '"') {
+        quoted = !quoted;
+      } else if (quoted) {
+        if (unit === '\\') i++;
+      } else if (unit === ':') {
+        members++;
+      } else if (unit === '{') {
+        open++;
+        if (open > 1) throw new GenerationTransportFailure('BAD_REQUEST', invalid);
+      } else if (unit === '[') {
+        throw new GenerationTransportFailure('BAD_REQUEST', invalid);
+      }
+    }
+    if (members !== 2) throw new GenerationTransportFailure('BAD_REQUEST', invalid);
+    let input: AppendViewNodesInput;
+    try {
+      input = JSON.parse(json) as AppendViewNodesInput;
+    } catch (error) {
+      if (error instanceof SyntaxError) throw new GenerationTransportFailure('BAD_REQUEST', invalid);
+      throw error as Error;
+    }
+    if (input === null || typeof input !== 'object' || Object.keys(input).length !== 2 ||
+      typeof input.source !== 'string' || typeof input.nodes !== 'string') {
+      throw new GenerationTransportFailure('BAD_REQUEST', invalid);
+    }
+    return input;
+  }
+
+  private async appendViewNodes(input: AppendViewNodesInput): Promise<string> {
+    if (this.appendTasks >= GenerationHandler.MAX_APPEND_TASKS) {
+      throw new GenerationTransportFailure('LIMIT', 'Too many pending append tasks');
+    }
+    this.appendTasks++;
+    try {
+      const result: Object = await taskpool.execute(appendViewNodesTask, input.source, input.nodes);
+      if (!Array.isArray(result)) {
+        throw new GenerationTransportFailure('BAD_RESPONSE', 'Invalid append task result');
+      }
+      const values: string[] = result as string[];
+      if (values.length !== 2 || typeof values[1] !== 'string') {
+        throw new GenerationTransportFailure('BAD_RESPONSE', 'Invalid append task result');
+      }
+      if (values[0] === 'FRAGMENT_SYNTAX') {
+        throw new GenerationTransportFailure('FRAGMENT_SYNTAX', values[1]);
+      }
+      if (values[0] !== 'OK') {
+        throw new GenerationTransportFailure('BAD_RESPONSE', 'Invalid append task result');
+      }
+      return values[1];
+    } finally {
+      this.appendTasks--;
+    }
   }
 
   private request(args: Object[]): GenerationDispatch {
