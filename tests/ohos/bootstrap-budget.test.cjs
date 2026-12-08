@@ -86,7 +86,7 @@ console.log('Retained bootstrap compile/oracle evidence: ' + stage);
 const plain = value => JSON.parse(JSON.stringify(value));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function harness(configure = input => input) {
-  const context = vm.createContext({});
+  const context = vm.createContext({__generationRetire: () => {}});
   for (const name of ['sandbox', 'protocol-host', 'public-protocol']) vm.runInContext(scripts[name], context);
   vm.runInContext('globalThis.protocolDeclarations = {' + Object.entries(declarations)
     .map(([id, expression]) => JSON.stringify(id) + ':' + expression).join(',') + '};', context);
@@ -152,8 +152,8 @@ for (const [label, waits] of [['missing', undefined], ['below', 1], ['fractional
 
 test('actual application snapshot/request roundtrip accepts current closed record and keeps string-ID ABI', async () => {
   const h = harness(); h.boot();
-  const config = JSON.stringify({ schema, intent: 'Bootstrap contract only', capabilities: [] });
-  h.context.__doCall('prepared', 'prepareGeneration', JSON.stringify([config, '{"text":"canonical context"}', 'Title', 'Intent']));
+  const config = { target: 'screen', clockIntervalMs: 1000, clockToleranceMs: 1000 };
+  h.context.__doCall('prepared', 'prepareGeneration', JSON.stringify([schema, '{"text":"canonical context"}', 'Title', 'Intent', config]));
   const result = JSON.parse(h.context.__bridgeResult('prepared'));
   assert.equal(result.ok, true); assert.equal(typeof result.value.id, 'string');
   assert.notEqual(h.call('requestTrace', [result.value.id]), '');

@@ -6,10 +6,7 @@ import { capabilityEndpoints, RESOURCE_NAMES, Snapshot } from './Protocol';
 import { Delivery, SessionSnapshot, SessionUpdate } from './OhosEmbedding';
 import { boundDiagnosticReport } from './CompileWorkerWire';
 
-export interface GenerationTransport {
-  choose(input: string): Promise<string>;
-  complete(system: string, input: string, previous: string, diagnostics: string): Promise<string>;
-}
+import { GenerationTransport, GenerationHandler } from './GenerationTransport';
 
 interface CompiledResult {
   fixtureJs: string | null;
@@ -143,7 +140,7 @@ class SessionEntry {
 export class EmbeddingHost {
   private resources: Map<string, ArrayBuffer>;
   private sessions: Map<string, SessionEntry> = new Map();
-  private gateway: GenerationTransport;
+  private readonly generation: GenerationHandler;
   private compilerWorkerPath: string;
   private sequence: number = 0;
   private epoch: number = 0;
@@ -164,11 +161,19 @@ export class EmbeddingHost {
     if (resources.size !== RESOURCE_NAMES.length) throw new Error('Unexpected runtime resource');
     if (compilerWorkerPath.length === 0) throw new Error('Missing compiler worker path');
     this.resources = resources;
-    this.gateway = gateway;
+    this.generation = new GenerationHandler(gateway, () => util.generateRandomUUID(),
+      (owner: string, ticket: string, json: string): boolean => jsvmhost.deliverGeneration(owner, ticket, json));
     this.compilerWorkerPath = compilerWorkerPath;
   }
 
   register(): void {
+    if (!jsvmhost.registerGeneration((owner: string, ticket: string, opJson: string) => {
+      this.generation.handle(owner, ticket, opJson).catch(() => {
+        try {
+          jsvmhost.deliverGeneration(owner, ticket, '{"ok":false,"error":{"code":"HOST_FAILED","message":"Generation handler settlement failed"}}');
+        } catch (_) { console.error('Generation native settlement unavailable'); }
+      });
+    })) throw new Error('Generation handler already registered or unavailable');
     jsvmhost.registerEmbedding((opJson: string) => {
       this.handleOp(opJson);
     });
@@ -411,9 +416,7 @@ export class EmbeddingHost {
     } catch (error) {
       return;
     }
-    if (op.module === 'embedding/model' || op.module === 'embedding/chooser') {
-      this.generationExternal(op);
-    } else if (op.module === 'embedding/checker') {
+    if (op.module === 'embedding/checker') {
       this.checkerExternal(op);
     } else if (op.function === 'run') {
       try { this.run(op); } catch (error) {
@@ -421,7 +424,7 @@ export class EmbeddingHost {
       }
     } else if (op.function === 'next') {
       this.next(op);
-    } else if (op.function === 'dispatch') {
+    } else if (op.module === 'embedding' && op.function === 'dispatch') {
       this.dispatch(op);
     } else if (op.function === 'published') {
       this.published(op);
@@ -430,25 +433,6 @@ export class EmbeddingHost {
     } else {
       this.reply(op.id, false, null, 'EMBEDDING_FAILED', 'Unknown session mechanism ' + op.function);
     }
-  }
-
-  private generationExternal(op: MechanismOp): void {
-    const isChoose = op.function === 'choose';
-    const input = isChoose ? (op.args[0] as string) : (op.args[1] as string);
-    if (!isChoose) {
-      console.info('DEAL_PROMPT <<<' + input + '>>>');
-    }
-    const startedAt = Date.now();
-    const task = isChoose
-      ? this.gateway.choose(input)
-      : this.gateway.complete(op.args[0] as string, input, op.args[2] as string, op.args[3] as string);
-    task.then((content: string) => {
-      this.operationTimings.set(op.id, new OperationTiming('model', Date.now() - startedAt));
-      this.reply(op.id, true, content, '', '');
-    }).catch((e: Error) => {
-      this.operationTimings.set(op.id, new OperationTiming('model', Date.now() - startedAt));
-      this.reply(op.id, false, null, 'GENERATION_FAILED', e.message);
-    });
   }
 
   logCompileAssets(): void {

@@ -1,4 +1,5 @@
 import jsvmhost from 'libjsvmhost.so';
+import { GenerationConfig } from './GenerationTransport';
 
 export interface GenerationContext {
   id: string;
@@ -126,10 +127,6 @@ export class ApplicationProtocol {
     return jsvmhost.registerDeclarations(declsJson);
   }
 
-  configureGeneration(configJson: string): void {
-    jsvmhost.configureGeneration(configJson);
-  }
-
   private value(raw: string, name: string): Object {
     const envelope = JSON.parse(raw) as BridgeEnvelope;
     if (envelope.ok === true) return envelope.value;
@@ -144,25 +141,21 @@ export class ApplicationProtocol {
 
   // Host-local setup: enqueue one immutable payload, including during cold boot.
   // The worker snapshots, issues the request and captures exactly this config.
-  prepareGeneration(configJson: string, contextJson: string, title: string, intent: string): Promise<GenerationRequest> {
+  prepareGeneration(schema: WireType, contextJson: string, title: string, intent: string, config: GenerationConfig): Promise<GenerationRequest> {
     return this.asyncValue(this.asyncCall('prepareGeneration',
-      JSON.stringify([configJson, contextJson, title, intent])), 'prepareGeneration') as Promise<GenerationRequest>;
+      JSON.stringify([schema.json(), contextJson, title, intent, config])), 'prepareGeneration') as Promise<GenerationRequest>;
   }
 
   snapshot(schema: WireType, json: string): GenerationContext {
     return this.value(this.sync('snapshot', JSON.stringify([schema.json(), json])), 'snapshot') as GenerationContext;
   }
 
-  request(title: string, intent: string, context: GenerationContext): GenerationRequest {
-    return this.value(this.sync('request', JSON.stringify([title, intent, context.id])), 'request') as GenerationRequest;
+  request(title: string, intent: string, context: GenerationContext, config: GenerationConfig): GenerationRequest {
+    return this.value(this.sync('request', JSON.stringify([title, intent, context.id, config])), 'request') as GenerationRequest;
   }
 
   generate(request: GenerationRequest): Promise<Experience> {
     return this.asyncValue(this.asyncCall('generate', JSON.stringify([request.id])), 'generate') as Promise<Experience>;
-  }
-
-  generationMetrics(experienceId: string): string {
-    return jsvmhost.generationMetrics(experienceId);
   }
 
   cancelGeneration(request: GenerationRequest): Promise<void> {

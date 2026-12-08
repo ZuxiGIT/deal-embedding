@@ -25,7 +25,8 @@ function build() {
     }
     const bindings = {};
     for (const name of ['sandbox', 'protocol-host', 'public-protocol', 'generation-session']) {
-      const source = path.join(embedding, 'android/assets/embedding/bindings', name + '.js');
+      const source = path.join(embedding, name === 'generation-session' ? 'ohos/bindings' :
+        'android/assets/embedding/bindings', name + '.js');
       const bytes = fs.readFileSync(source);
       write(path.join(stage, 'bindings', name + '.js'), bytes);
       bindings[name] = { path: 'bindings/' + name + '.js', source, sha256: sha256(bytes) };

@@ -5,12 +5,11 @@ declare module 'libjsvmhost.so' {
     registerEmbedding(handler: (opJson: string) => void): void;
     deliverMechanism(replyJson: string): void;
     getCompiled(experienceId: string): string;
-    generationMetrics(experienceId: string): string;
-    configureGeneration(configJson: string): string;
+    registerGeneration(handler: (owner: string, ticket: string, opJson: string) => void): boolean;
+    deliverGeneration(owner: string, ticket: string, replyJson: string): boolean;
     registerDeclarations(declsJson: string): string;
     storeCompiled(deal: string, dealui: string, compiled: string): string;
     getCompileAssets(): string;
-    recordCompileNs(ns: number): void;
   }
   const bridge: JsvmHostBridge;
   export default bridge;

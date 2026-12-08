@@ -228,8 +228,9 @@ def validate(stage):
     if len(runtimes) != 1:
         raise ValueError('Mixed runtime revisions')
     for name, binding in inventory['bindings'].items():
+        directory = 'ohos/bindings' if name == 'generation-session' else 'android/assets/embedding/bindings'
         binding['sourceText'] = direct_source(stage, binding, f'bindings/{name}.js', sources,
-                                             'embedding', f'android/assets/embedding/bindings/{name}.js')
+                                             'embedding', f'{directory}/{name}.js')
     for key, (dependency, relative) in expected_inputs.items():
         item = inventory['compileInputs'][key]
         item['sourceText'] = direct_source(stage, item, 'compile-inputs/' + key,
@@ -313,7 +314,8 @@ def header(inventory):
     if len(ui) != 1:
         raise ValueError('Missing canonical application UI module')
     entries['ui'] = ui[0]
-    bootstrap = 'globalThis.generationFactories=__nativeBundles.generation;\n'
+    bootstrap = 'globalThis.generationFactories=Object.freeze(__nativeBundles.generation);\n'
+    bootstrap += 'globalThis.generationEntry=' + json.dumps(entries['generation']) + ';\n'
     bootstrap += '__bootInventory(__nativeBundles.application,__nativeBundles.controller,' + json.dumps(entries) + ');\n'
     lines.append('static const char* const bootstrap =\n' + c_string(bootstrap) + ';')
     lines.append('} // namespace embedding_native\n')
