@@ -1,0 +1,12 @@
+oh_modules/
+build/
+.hvigor/
+.cxx/
+local.properties
+oh-package-lock.json5
+*.har
+/embedding/BuildProfile.ets
+/embedding/src/main/cpp/controller_bundle.h
+/embedding/src/main/ets/Protocol.ts
+/embedding/src/main/ets/deal-compiler/
+/embedding/src/main/resources/rawfile/generated/

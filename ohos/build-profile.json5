@@ -1,0 +1,8 @@
+{
+  "app": {
+    "signingConfigs": [],
+    "products": [{"name": "default", "compileSdkVersion": "26", "compatibleSdkVersion": "12", "targetSdkVersion": "12", "runtimeOS": "OpenHarmony"}],
+    "buildModeSet": [{"name": "debug"}, {"name": "release"}]
+  },
+  "modules": [{"name": "embedding", "srcPath": "./embedding", "targets": [{"name": "default", "applyToProducts": ["default"]}]}]
+}

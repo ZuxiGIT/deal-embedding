@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Stage only framework runtime resources and the canonical compiler."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import dependencies
+
+ROOT = dependencies.ROOT
+TOOLS = Path(__file__).resolve().parent
+MODULE = ROOT / 'ohos/embedding/src/main'
+
+
+def main():
+    provenance = dependencies.admitted()
+    paths = dependencies.selected_paths()
+    sdk = json.loads(subprocess.check_output(['python3', TOOLS / 'check-sdk.py', '--identity'], text=True))
+    with tempfile.TemporaryDirectory(prefix='embedding-ohos-resources-') as directory:
+        stage = Path(directory)
+        tsc = Path(sdk['language']['loader']) / 'node_modules/typescript/bin/tsc'
+        subprocess.run(['node', tsc, '--target', 'ES2020', '--module', 'commonjs', '--strict', '--skipLibCheck',
+                        '--outDir', stage, TOOLS / 'bridge/Protocol.ts'], check=True)
+        raw = stage / 'generated'
+        raw.mkdir()
+        protocol = (stage / 'Protocol.js').read_text()
+        (raw / 'protocol.js').write_text('globalThis.ArkProtocol=(()=>{const exports={};\n' + protocol + '\nreturn exports;})();\n')
+        shutil.copyfile(paths['ui'] / 'runtime-js/session.js', raw / 'session.js')
+        for name in ('bootstrap.html', 'adapter.js'):
+            shutil.copyfile(TOOLS / 'web' / name, raw / name)
+        resources = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(raw.iterdir())}
+        subprocess.run(['python3', TOOLS / 'sync-compiler.py'], check=True)
+        if dependencies.admitted() != provenance:
+            raise ValueError('Preparation inputs changed')
+        (raw / 'manifest.json').write_text(json.dumps({'adapterVersion': 1,
+            'testOnly': provenance['mode'] == 'local-candidate', 'sourceProvenance': provenance,
+            'sdkProvenance': sdk, 'resources': resources}, indent=2, sort_keys=True) + '\n')
+        target = MODULE / 'resources/rawfile/generated'
+        if target.exists():
+            shutil.rmtree(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(raw, target)
+        shutil.copyfile(TOOLS / 'bridge/Protocol.ts', MODULE / 'ets/Protocol.ts')
+        print('Prepared neutral resources:', ', '.join(resources))
+
+
+if __name__ == '__main__':
+    main()
