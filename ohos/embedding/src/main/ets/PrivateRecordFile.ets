@@ -1,0 +1,129 @@
+import fs from '@ohos.file.fs';
+import { BusinessError } from '@ohos.base';
+
+const NO_SUCH_FILE: number = 13900002;
+
+export class PrivateRecordFailure extends Error {
+  readonly code: string = 'STORAGE_FAILED';
+
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+// Internal, schema-neutral private-file mechanism. The future saved-record
+// codec supplies and validates the complete bytes; existence is not evidence
+// of compatible state, successful preparation, or permission to mount.
+// filesDir must be the trusted host's existing local application filesDir.
+// Cooperating writers use the same permanent lock file; never unlink it.
+export class PrivateRecordFile {
+  private readonly directory: string;
+  private readonly path: string;
+  private readonly maximumBytes: number;
+
+  constructor(filesDir: string, name: string, maximumBytes: number) {
+    if (filesDir.length === 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(name) ||
+      !Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) {
+      throw new PrivateRecordFailure('Invalid private record location or byte bound');
+    }
+    this.directory = filesDir;
+    this.path = filesDir + '/deal-embedding-' + name + '.record';
+    this.maximumBytes = maximumBytes;
+  }
+
+  private async exists(): Promise<boolean> {
+    try {
+      await fs.lstat(this.path);
+      return true;
+    } catch (error) {
+      // Only an explicit missing entry is absence. Permission, I/O and
+      // unsupported locations must not be mistaken for a fresh Experience.
+      if ((error as BusinessError).code === NO_SUCH_FILE) return false;
+      throw new PrivateRecordFailure('Cannot determine whether private record exists');
+    }
+  }
+
+  // No normalization, JSON interpretation, migration or deletion. Even empty
+  // or unsupported bytes belong to an existing record, not a fresh start.
+  async read(): Promise<ArrayBuffer | null> {
+    try {
+      const parent: fs.Stat = await fs.lstat(this.directory);
+      if (!parent.isDirectory()) throw new PrivateRecordFailure('Private record directory unavailable');
+      if (!await this.exists()) return null;
+      const file: fs.File = await fs.open(this.path, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
+      try {
+        const info: fs.Stat = await fs.stat(file.fd);
+        if (!info.isFile() || info.size > this.maximumBytes || !Number.isSafeInteger(info.size) || info.size < 0) {
+          throw new PrivateRecordFailure('Invalid or oversized private record; bytes preserved');
+        }
+        // Read one extra byte to refuse changed/trailing data, not truncate it.
+        const buffer: ArrayBuffer = new ArrayBuffer(info.size + 1);
+        const count: number = await fs.read(file.fd, buffer);
+        if (count !== info.size) throw new PrivateRecordFailure('Incomplete private record read');
+        return buffer.slice(0, count);
+      } finally {
+        await fs.close(file);
+      }
+    } catch (_) {
+      throw new PrivateRecordFailure('Cannot read private record; stored data preserved');
+    }
+  }
+
+  // First persist only. This is deliberately NOT a restore, update or forget
+  // API. A later typed codec must validate existing bytes before any update.
+  // Reject rather than replace *any* existing destination, even identical bytes.
+  // Successful completion requires full write, fsync, close, rename and parent
+  // directory sync. A failure after rename may leave a complete record; the
+  // caller must report failure, not delete it or retry as a fresh start.
+  async create(value: ArrayBuffer): Promise<void> {
+    try {
+      if (value.byteLength === 0 || value.byteLength > this.maximumBytes) {
+        throw new PrivateRecordFailure('Invalid private record byte length');
+      }
+      // Copy before the first await so mutable caller buffers cannot alter
+      // the content after the operation was admitted to this mechanism.
+      const bytes: ArrayBuffer = value.slice(0);
+      const parent: fs.Stat = await fs.lstat(this.directory);
+      if (!parent.isDirectory()) throw new PrivateRecordFailure('Private record directory unavailable');
+      const lock: fs.File = await fs.open(this.path + '.lock',
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
+      try {
+        if (!(await fs.stat(lock.fd)).isFile()) throw new PrivateRecordFailure('Invalid private record lock');
+        lock.tryLock(true);
+        if (await this.exists()) throw new PrivateRecordFailure('Private record already exists');
+        const staging: string = await fs.mkdtemp(this.path + '.pending-XXXXXX');
+        try {
+          const temporary: string = staging + '/record';
+          const file: fs.File = await fs.open(temporary, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
+          try {
+            if (await fs.write(file.fd, bytes) !== bytes.byteLength) {
+              throw new PrivateRecordFailure('Incomplete private record write');
+            }
+            await fs.fsync(file.fd);
+          } finally {
+            await fs.close(file);
+          }
+          // The unique staging directory resides on the same filesystem.
+          // Lock serializes the existence check and atomic publication; no
+          // competing writer using this mechanism can replace the record.
+          await fs.rename(temporary, this.path);
+        } finally {
+          // Only remove this attempt's unique temporary directory, never
+          // old pending data, the final record, or another writer's lock.
+          await fs.rmdir(staging);
+        }
+        const directory: fs.File = await fs.open(this.directory, fs.OpenMode.READ_ONLY | fs.OpenMode.DIR | fs.OpenMode.NOFOLLOW);
+        try {
+          await fs.fsync(directory.fd);
+        } finally {
+          await fs.close(directory);
+        }
+      } finally {
+        // Closing releases the kernel flock, including on a failed write.
+        await fs.close(lock);
+      }
+    } catch (_) {
+      throw new PrivateRecordFailure('Cannot publish private record; save not confirmed');
+    }
+  }
+}
