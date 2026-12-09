@@ -109,11 +109,19 @@ def inspect_har(project, artifact, provenance, stage):
     manifest = json.loads(files[resources + 'manifest.json'])
     if manifest['testOnly'] is not True or manifest['sourceProvenance'] != provenance:
         raise ValueError('HAR resource provenance mismatch')
+    expected_resources = {'bootstrap.html', 'protocol.js', 'session.js', 'adapter.js',
+                          'prop-constraints.json', 'card-profile.json', 'prop-declarations.json',
+                          'text-pattern.js', 'renderer-admission.js'}
+    if set(manifest['resources']) != expected_resources:
+        raise ValueError('Unexpected HAR manifest resource inventory')
     for name, value in manifest['resources'].items():
         if digest(files[resources + name]) != value:
             raise ValueError('HAR runtime resource drift: ' + name)
-    if set(n[len(resources):] for n in names if n.startswith(resources)) != {'bootstrap.html', 'protocol.js', 'session.js', 'adapter.js', 'manifest.json'}:
+    if set(n[len(resources):] for n in names if n.startswith(resources)) != expected_resources | {'manifest.json'}:
         raise ValueError('Unexpected HAR runtime resource')
+    for name in ('text-pattern.js', 'renderer-admission.js'):
+        if manifest['resources'][name] != provenance['inputs']['embedding']['files']['android/assets/embedding/bindings/' + name]:
+            raise ValueError('HAR shared renderer binding provenance mismatch: ' + name)
     native = files['package/libs/arm64-v8a/libjsvmhost.so']
     if native[:4] != b'\x7fELF' or native[4:6] != b'\x02\x01' or int.from_bytes(native[18:20], 'little') != 183 or int.from_bytes(native[16:18], 'little') != 3:
         raise ValueError('Expected ARM64 shared object')

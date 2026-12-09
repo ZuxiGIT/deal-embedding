@@ -3,6 +3,48 @@ export const BOOTSTRAP = ORIGIN + '/bootstrap.html';
 // fixture.js is mount-specific checked code, never a packaged raw resource.
 export const RESOURCE_NAMES: ReadonlyArray<string> = Object.freeze(['bootstrap.html', 'protocol.js', 'session.js', 'adapter.js']);
 const SESSION_RESOURCES = [...RESOURCE_NAMES, 'fixture.js'];
+// Host-only resource names. Never serve these through the experimental page's gate.
+export const RENDERER_PROJECTIONS: ReadonlyArray<string> = Object.freeze([
+  'prop-constraints.json', 'card-profile.json', 'prop-declarations.json'
+]);
+export const RENDERER_BINDINGS: ReadonlyArray<string> = Object.freeze(['text-pattern.js', 'renderer-admission.js']);
+
+/**
+ * Assemble the private Session issue from the exact packaged pack projections, as
+ * Android RendererContractScript does. The host must supply its frozen target,
+ * never an application or tree value. Load the returned script and the shared
+ * RENDERER_BINDINGS before opening an isolate or evaluating compiled modules.
+ * This only constructs renderer input; it does not admit a candidate or mount.
+ */
+export function rendererContractScript(target: string, projections: ReadonlyMap<string, string>): string {
+  requireValue(target === 'screen' || target === 'chat' || target === 'card', 'ADMISSION_TARGET: invalid renderer target');
+  const read = (name: string): Record<string, unknown> => {
+    const text = projections.get(name);
+    if (text === undefined) throw new Error('ADMISSION_PACK: issued renderer projection missing: ' + name);
+    try {
+      const value = record(JSON.parse(text));
+      if (value.version !== 2) throw new Error('Pack version mismatch');
+      return value;
+    } catch (_) {
+      throw new Error('ADMISSION_PACK: invalid renderer projection: ' + name);
+    }
+  };
+  const contract = {
+    target,
+    constraints: read('prop-constraints.json'),
+    card: read('card-profile.json'),
+    declarations: read('prop-declarations.json')
+  };
+  // JSON data is quoted again as a JS string so __proto__ and other JSON keys
+  // retain JSON semantics, rather than being interpreted as object-literal syntax.
+  const literal = JSON.stringify(JSON.stringify(contract)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  return `(() => { const issued = JSON.parse(${literal});
+    const deep = value => { if (value !== null && typeof value === 'object') {
+      Object.freeze(value); for (const name of Object.keys(value)) deep(value[name]); } };
+    deep(issued);
+    Object.defineProperty(globalThis, 'rendererContract', {value: issued, writable: false, configurable: false});
+  })();`;
+}
 export const MAX_BYTES = 32768;
 export const MAX_PENDING = 8;
 export const MAX_RATE = 64;

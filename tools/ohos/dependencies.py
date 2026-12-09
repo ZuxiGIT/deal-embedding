@@ -33,8 +33,10 @@ def source_manifest(paths):
         # Only library inputs, never application/test files from this repository.
         scope = ('core', 'ui', 'docs/spec-v0.8.md', 'dependencies.lock.json', 'ohos',
                  'tools/ohos', 'tools/controller-mechanisms.d.deal', 'tools/application-consumer.deal',
+                 'tools/pack-conformance.py', 'tools/ui-vocabulary.json',
                  *('android/assets/embedding/bindings/' + name + '.js'
-                   for name in ('sandbox', 'protocol-host', 'public-protocol', 'generation-session'))) if name == 'embedding' else ()
+                   for name in ('sandbox', 'protocol-host', 'public-protocol', 'generation-session',
+                                'renderer-admission', 'text-pattern'))) if name == 'embedding' else ()
         files = set(git(checkout, 'ls-files', '-z', '--', *scope).decode().split('\0') +
                     git(checkout, 'ls-files', '--others', '--exclude-standard', '-z', '--', *scope).decode().split('\0')) - {''}
         if name != 'embedding' and git(checkout, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'):

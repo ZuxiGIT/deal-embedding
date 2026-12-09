@@ -51,5 +51,9 @@ test('neutral raw resources omit checked code, but the per-mount resource gate s
   assert.equal(gate.admit(api.ORIGIN + '/fixture.js', 'GET', false), 'fixture.js');
   assert.equal(gate.admit(api.ORIGIN + '/fixture.js', 'GET', false), null);
   assert.equal(gate.complete(), true);
-  assert.deepEqual(fs.readdirSync(raw).sort(), [...names, 'manifest.json'].sort());
+  const rendererNames = [...api.RENDERER_PROJECTIONS, ...api.RENDERER_BINDINGS];
+  for (const name of rendererNames) {
+    assert.equal(gate.admit(api.ORIGIN + '/' + name, 'GET', false), null);
+  }
+  assert.deepEqual(fs.readdirSync(raw).sort(), [...names, ...rendererNames, 'manifest.json'].sort());
 });

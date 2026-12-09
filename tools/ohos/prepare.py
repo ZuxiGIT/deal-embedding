@@ -29,6 +29,17 @@ def main():
         shutil.copyfile(paths['ui'] / 'runtime-js/session.js', raw / 'session.js')
         for name in ('bootstrap.html', 'adapter.js'):
             shutil.copyfile(TOOLS / 'web' / name, raw / name)
+        # The renderer input uses the same projections and validator as Android's
+        # RendererContract/DealSessionBindings. These are host-only raw resources,
+        # not additions to the legacy exact-origin RESOURCE_NAMES allowlist.
+        subprocess.run(['python3', ROOT / 'tools/pack-conformance.py',
+                        '--pack', ROOT / 'ui/platform.dealui-pack',
+                        '--theme', ROOT / 'ui/theme.json',
+                        '--constraints', ROOT / 'ui/prop-constraints.json',
+                        '--inventory', ROOT / 'tools/ui-vocabulary.json',
+                        '--assets', raw], check=True)
+        for name in ('renderer-admission.js', 'text-pattern.js'):
+            shutil.copyfile(ROOT / 'android/assets/embedding/bindings' / name, raw / name)
         resources = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(raw.iterdir())}
         subprocess.run(['python3', TOOLS / 'sync-compiler.py'], check=True)
         if dependencies.admitted() != provenance:
