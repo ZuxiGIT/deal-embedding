@@ -51,6 +51,26 @@ export interface WireTypeJson {
   maximumNumber: number;
 }
 
+// App-owned disclosure metadata, separate from handler/declaration registration.
+export interface CapabilityParameter {
+  name: string;
+  type: WireTypeJson;
+}
+
+export interface CapabilityFunction {
+  name: string;
+  description: string;
+  parameters: CapabilityParameter[];
+  result: WireTypeJson;
+}
+
+export interface CapabilityContract {
+  module: string;
+  description: string;
+  version: number;
+  functions: CapabilityFunction[];
+}
+
 export class WireField {
   name: string;
   type: WireType;
@@ -207,8 +227,15 @@ export class ApplicationProtocol {
     return this.asyncValue(this.asyncCall('forget', JSON.stringify([experience.id])), 'forget').then(() => {});
   }
 
-  refresh(): Promise<Object> {
-    return this.asyncValue(this.asyncCall('refresh', JSON.stringify([])), 'refresh');
+  // Publish the complete host-approved metadata snapshot before issuing requests.
+  // This operation neither registers executable providers nor grants access.
+  async publishCatalogue(contracts: CapabilityContract[]): Promise<void> {
+    const json: string = JSON.stringify(contracts);
+    await this.asyncValue(this.asyncCall('publishCatalogue', json), 'publishCatalogue');
+  }
+
+  refresh(): Promise<CapabilityContract[]> {
+    return this.asyncValue(this.asyncCall('refresh', JSON.stringify([])), 'refresh') as Promise<CapabilityContract[]>;
   }
 
   grant(moduleName: string): void {

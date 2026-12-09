@@ -338,11 +338,110 @@ function loadEts(file) {
 }
 const { GenerationHandler, GenerationTransportFailure } = loadEts(handlerPath);
 const tick = () => new Promise(resolve => setImmediate(resolve));
+// Native public async command/pump seam: actual bridge and compiled policy,
+// not a stub of refresh or a bootstrap injection.
+function catalogueHarness() {
+  const nativeCalls = [];
+  const h = harness(c => {
+    c.__mechanism = (fn,args) => {
+      nativeCalls.push(fn);
+      return JSON.stringify(fn === 'shutdown' ? {ok:true,value:null} : {ok:false,code:'UNSUPPORTED_MECHANISM',message:fn});
+    };
+  });
+  h.boot();
+  const c = h.context;
+  let seq = 0;
+  async function submit(name, json) {
+    const key = 'catalogue-' + (++seq);
+    c.__doCall(key,name,json);
+    await tick(); c.__bridgeTake(); await tick();
+    const response = c.__bridgeResult(key);
+    assert.notEqual(response, '', 'public result settled');
+    return JSON.parse(response);
+  }
+  // Execute the actual dynamic ArkTS public adapter with only NAPI doubled.
+  const file = path.join(etsRoot,'ApplicationProtocol.ets');
+  const mod = {exports:{}};
+  vm.compileFunction(transpileSource(fs.readFileSync(file,'utf8'),file),['module','exports','require'])(mod,mod.exports,name => {
+    assert.equal(name,'libjsvmhost.so');
+    return {default:{async:async (op,json) => JSON.stringify(await submit(op,json)),sync:(op,json) => c.__doInvoke(op,json)}};
+  });
+  return {h,c,submit,api:new mod.exports.ApplicationProtocol(),nativeCalls};
+}
 const frozenConfig = {target:'screen', clockIntervalMs:1000, clockToleranceMs:1500};
 const contract = {module:'host/example', description:'Read labels', version:1, functions:[{
   name:'readLabels',description:'Read labels',parameters:[{name:'query',type:wire('string')}],
   result:{...wire('array'),element:wire('string')}
 }]};
+test('typed local catalogue publication and refresh leave grants explicit, ordered and isolated', async () => {
+  const {h,c,api,nativeCalls} = catalogueHarness();
+  assert.deepEqual(await api.refresh(),[]);
+  assert.throws(() => api.grant(contract.module), {code:'INVALID_ARGUMENT'});
+  const second = {...plain(contract),module:'host/other',description:'Other labels'};
+  const input = [plain(contract),second];
+  const publication = api.publishCatalogue(input);
+  input[0].description = 'caller changed';
+  await publication;
+  const expected = [contract,second];
+  assert.equal(c.publicProtocol.permissionIdentity(),'');
+  assert.equal(c.publicProtocol.permitted(contract.module),null);
+  const returned = await api.refresh();
+  assert.deepEqual(returned,expected);
+  returned[0].description = 'changed result';
+  assert.deepEqual(await api.refresh(),expected);
+  api.grant(contract.module);
+  const epoch = c.publicProtocol.permitted(contract.module);
+  assert.equal(typeof epoch,'string');
+  await api.publishCatalogue(expected);
+  assert.equal(c.publicProtocol.permitted(contract.module),epoch);
+  api.revoke(contract.module);
+  assert.equal(c.publicProtocol.permitted(contract.module),null);
+  api.grant(contract.module);
+  assert.notEqual(c.publicProtocol.permitted(contract.module),epoch);
+  assert.deepEqual(nativeCalls,[]);
+  await api.publishCatalogue([]);
+  assert.deepEqual(await api.refresh(),[]);
+  assert.throws(() => api.grant(contract.module),{code:'INVALID_ARGUMENT'});
+  const stopping = h.call('shutdown'); await tick(); c.__bridgeTake(); await stopping;
+  await assert.rejects(api.publishCatalogue(expected),{code:'STOPPED'});
+  await assert.rejects(api.refresh(),{code:'STOPPED'});
+  assert.deepEqual(nativeCalls,['shutdown']);
+});
+
+test('invalid entire local catalogue is refused without replacing the accepted snapshot or epochs', async () => {
+  const {c,api,submit,nativeCalls} = catalogueHarness();
+  await api.publishCatalogue([contract]); api.grant(contract.module);
+  const epoch = c.publicProtocol.permissionIdentity();
+  const invalid = [
+    c => c.module='example', c => c.version=2, c => c.description='', c => c.description='x'.repeat(513),
+    c => c.description='\ud800', c => c.functions=[], c => c.functions[0].name='return',
+    c => c.functions[0].name='x-y', c => c.functions[0].description=null,
+    c => c.functions.push(plain(c.functions[0])),
+    c => c.functions[0].parameters.push(plain(c.functions[0].parameters[0])),
+    c => c.functions[0].result.element=null, c => c.functions[0].result.maximum=8193,
+    c => c.functions[0].result.minimumNumber=101, c => c.functions[0].result.maximum=1.5,
+    c => c.functions[0].result.element.kind='map', c => c.functions[0].result.element.extra=1,
+    c => delete c.functions[0].result.element.maximum,
+    c => c.functions[0].result.element.fields=[{name:'x',type:wire('number'),optional:false}],
+    c => { let t=wire('string'); for(let i=0;i<9;i++)t={...wire('array'),element:t}; c.functions[0].result=t; },
+    c => { c.functions=Array.from({length:32},(_,i)=>({...plain(c.functions[0]),name:'f'+i,description:'x'.repeat(512)})); }
+  ];
+  for (const change of invalid) {
+    const bad = {...plain(contract),module:'host/invalid'}; change(bad);
+    await assert.rejects(api.publishCatalogue([contract,bad]),{code:'INVALID_ARGUMENT'});
+    assert.deepEqual(await api.refresh(),[contract]);
+    assert.equal(c.publicProtocol.permissionIdentity(),epoch);
+  }
+  const encoded=JSON.stringify([contract]);
+  for (const text of [encoded.replace('"version":1','"version":1,"version":1'), encoded+' trailing', '[null]', '{"functions":[]}', encoded.replace('"maximum":100','"maximum":1e400'), ' '.repeat(32769)]) {
+    assert.equal((await submit('publishCatalogue',text)).code,'INVALID_ARGUMENT');
+  }
+  await assert.rejects(api.publishCatalogue([contract,contract]),{code:'INVALID_ARGUMENT'});
+  await assert.rejects(api.publishCatalogue(Array.from({length:33},(_,i)=>({...contract,module:'host/m'+i}))),{code:'INVALID_ARGUMENT'});
+  assert.deepEqual(await api.refresh(),[contract]); assert.equal(c.publicProtocol.permissionIdentity(),epoch);
+  assert.deepEqual(nativeCalls,[]);
+});
+
 function generationHarness(injectedContracts = true, probe = null) {
   const calls = [], events = [], replies = [], results = [];
   const h = harness(c => {
@@ -366,7 +465,7 @@ function generationHarness(injectedContracts = true, probe = null) {
         return create(scoped,entry,...args);
       };
     }
-    c.__mechanism = (fn,args) => JSON.stringify(fn === 'refresh' ? {ok:true,value:[]} : {ok:false,code:'UNSUPPORTED_MECHANISM',message:fn});
+    c.__mechanism = (fn,args) => JSON.stringify({ok:false,code:'UNSUPPORTED_MECHANISM',message:fn});
   });
   h.boot();
   const c = h.context;
@@ -431,6 +530,38 @@ test('consumed Request (injected nonempty catalogue downstream control) reaches 
   assert.equal(g.calls.length,2); assert.equal(g.events.filter(e=>e.kind==='retire').length,1);
   assert.deepEqual(plain(g.h.call('saved')),[]);
   assert.equal((await g.generate(id)).code,'INVALID_ARGUMENT');
+});
+
+test('published catalogue reaches real compiled generation from frozen requests, not later publications', async () => {
+  const g = generationHarness(false);
+  const before = g.request('before publication');
+  const publish = async (contracts) => {
+    g.c.__doCall('publish','publishCatalogue',JSON.stringify(contracts));
+    assert.deepEqual(JSON.parse(g.c.__bridgeResult('publish')),{ok:true,value:null});
+  };
+  const other = {...plain(contract),module:'host/other',description:'Other catalogue',functions:[{
+    name:'readOther',description:'Read synthetic metadata',parameters:[{name:'from',type:wire('string')}],
+    result:{...wire('array'),element:{...wire('array'),element:wire('number')}}
+  }]};
+  await publish([contract,other]);
+  const first = g.request('first publication');
+  await publish([other]);
+  const second = g.request('second publication');
+  await publish([]);
+  assert.equal(g.c.publicProtocol.permissionIdentity(),'');
+  const results = [g.generate(before),g.generate(first),g.generate(second)];
+  await g.until(3);
+  for (const [i, contracts] of [[],[contract,other],[other]].entries()) {
+    const prompt=g.calls[i].request.input;
+    assert.ok(prompt.includes('FROZEN CONTRACTS (data)\n'+JSON.stringify(contracts)+'\nCOMPILER PROVIDER DECLARATIONS\n'));
+    assert.equal(prompt.includes('export function readLabels(arg0: string): Promise<string[]>;'),i===1);
+    assert.equal(prompt.includes('export function readOther(arg0: string): Promise<number[][]>;'),i!==0);
+  }
+  for (const id of [before,first,second]) assert.equal(g.invoke('cancel',[id]).ok,true);
+  for (const result of results) assert.equal((await result).code,'CANCELLED');
+  for (const call of g.calls) call.resolve(g.whole);
+  await g.pump(); await g.pump();
+  assert.equal(g.calls.length,3); assert.deepEqual(plain(g.h.call('saved')),[]);
 });
 
 test('independent owners settle in reverse, preserve facts and classify operational failure without retry', async () => {

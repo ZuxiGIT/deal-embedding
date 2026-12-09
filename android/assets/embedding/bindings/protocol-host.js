@@ -30,11 +30,11 @@ globalThis.protocolHost = function(id, declarations, rt) {
     return value;
   }
   globalThis.protocolPlain=plain;
-  function checkedContext(schema, text, maximumBytes, maximumDepth, maximumFields, maximumLength) {
-    const fail=(code,message)=>{throw rt.errorValue(code,message);};
-    const need=(condition,message)=>{if(!condition)fail('INVALID_ARGUMENT',message);};
-    const validText=value=>{let bytes=0;for(const ch of value){const cp=ch.codePointAt(0);need(cp<0xd800||cp>0xdfff,'Invalid Unicode encoding');bytes+=cp<0x80?1:cp<0x800?2:cp<0x10000?3:4;}return bytes;};
-    need(validText(text)<=maximumBytes,'Context UTF-8 byte bound');
+  // Shared schema and UTF-8 boundary: both context and capability metadata use
+  // the same WireType domain. Closed nominal decoding precedes catalogue checks.
+  function need(condition,message){if(!condition)throw rt.errorValue('INVALID_ARGUMENT',message);}
+  function validText(value){let bytes=0;for(const ch of value){const cp=ch.codePointAt(0);need(cp<0xd800||cp>0xdfff,'Invalid Unicode encoding');bytes+=cp<0x80?1:cp<0x800?2:cp<0x10000?3:4;}return bytes;}
+  function checkWireSchema(schema,maximumDepth,maximumFields,maximumLength){
     const ancestors=new Set();
     function checkSchema(t,depth){
       need(depth<=maximumDepth&&!ancestors.has(t),'Schema depth/cycle');ancestors.add(t);
@@ -44,6 +44,15 @@ globalThis.protocolHost = function(id, declarations, rt) {
       const names=new Set();for(const f of t.fields){need(/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(f.name)&&!names.has(f.name)&&typeof f.optional==='boolean','Wire field');names.add(f.name);checkSchema(f.type,depth+1);}
       if(t.element!==null)checkSchema(t.element,depth+1);ancestors.delete(t);
     }
+    checkSchema(schema,0);
+  }
+  // The OHOS trusted publication boundary reuses the context schema checks;
+  // callers supply already nominally decoded contracts, not untrusted records.
+  globalThis.protocolCheckWireSchema=checkWireSchema;
+  globalThis.protocolUtf8Bytes=validText;
+  function checkedContext(schema, text, maximumBytes, maximumDepth, maximumFields, maximumLength) {
+    const fail=(code,message)=>{throw rt.errorValue(code,message);};
+    need(validText(text)<=maximumBytes,'Context UTF-8 byte bound');
     function checkValue(t,v){
       if(t.kind==='number')need(typeof v==='number'&&Number.isFinite(v)&&v>=t.minimumNumber&&v<=t.maximumNumber,'Numeric value');
       else if(t.kind==='string'){need(typeof v==='string'&&v.length<=t.maximum,'String value');validText(v);}
@@ -52,7 +61,7 @@ globalThis.protocolHost = function(id, declarations, rt) {
       else if(t.kind==='array'){need(Array.isArray(v)&&v.length<=t.maximum,'Array value');for(const item of v)checkValue(t.element,item);}
       else {need(v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).every(k=>t.fields.some(f=>f.name===k)),'Closed record');for(const f of t.fields){if(Object.hasOwn(v,f.name))checkValue(f.type,v[f.name]);else need(f.optional,'Required field');}}
     }
-    const plainSchema=plain(schema);checkSchema(plainSchema,0);
+    const plainSchema=plain(schema);checkWireSchema(plainSchema,maximumDepth,maximumFields,maximumLength);
     let value;try{value=rt.jsonParseText(text);}catch(error){fail('INVALID_JSON','Context JSON: '+error.message);}
     checkValue(plainSchema,value);
     return record('@$external/embedding/controller-mechanisms/ContextValue',{schema:plainSchema,json:JSON.stringify(value)});

@@ -74,6 +74,9 @@ const char* BRIDGE_JS = R"JS(
   const requestConfigs = new Map(), owners = new Map(), requests = new Map();
   const generationEvents = [];
   let sequence = 0;
+  // Metadata only, on the existing serialized controller host lane. No handlers,
+  // declaration registration, permission or consent is stored or changed here.
+  let catalogue = [];
   function codeOf(error) {
     return error && (error.code || (error.$classname === 'Error' && error.name)) || 'GENERATION_FAILED';
   }
@@ -85,6 +88,53 @@ const char* BRIDGE_JS = R"JS(
       throw failure('INVALID_ARGUMENT', 'Expected a target, positive clock interval and tolerance covering the interval');
     }
     return Object.freeze({target:value.target, clockIntervalMs:value.clockIntervalMs, clockToleranceMs:value.clockToleranceMs});
+  }
+  // Adapt the Android CapabilityBoundary bounds to the existing DEAL nominal
+  // decoder and shared WireType validator. Do not derive metadata from handlers
+  // or declarations; both lack the full schema and original names.
+  function checkedCatalogue(text) {
+    const need = (ok, message) => { if (!ok) throw failure('INVALID_ARGUMENT', message); };
+    need(typeof text === 'string' && protocolUtf8Bytes(text) <= 32768, 'Catalogue UTF-8 byte bound');
+    let contracts;
+    try {
+      contracts = protocolPlain(publicRuntime.jsonDecode(text, '[@$external/embedding/CapabilityContract]'));
+    } catch (_) { throw failure('INVALID_ARGUMENT', 'Expected closed CapabilityContract array'); }
+    need(contracts.length <= 32, 'Catalogue module bound');
+    const identifiers = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+    // Same declaration-position keywords as Android CapabilityBoundary and DEAL Lexer.
+    const keywords = new Set('let const class function async await return if else while for of break continue null true false import export from delete try catch throw as typeof instanceof'.split(' '));
+    const description = value => value.length >= 1 && value.length <= 512 && protocolUtf8Bytes(value) > 0;
+    const modules = new Set();
+    for (const contract of contracts) {
+      need(/^host\/[a-z][a-z0-9-]{0,63}$/.test(contract.module) && !modules.has(contract.module), 'Unique host module required');
+      modules.add(contract.module);
+      need(contract.version === 1 && description(contract.description), 'Contract version/description');
+      need(contract.functions.length >= 1 && contract.functions.length <= 32, 'Contract function bound');
+      const functions = new Set();
+      for (const fn of contract.functions) {
+        need(identifiers.test(fn.name) && !keywords.has(fn.name) && !functions.has(fn.name), 'Unique DEAL function name required');
+        functions.add(fn.name);
+        need(description(fn.description) && fn.parameters.length <= 8, 'Function description/parameter bound');
+        const parameters = new Set();
+        for (const parameter of fn.parameters) {
+          need(identifiers.test(parameter.name) && !parameters.has(parameter.name), 'Unique parameter name required');
+          parameters.add(parameter.name);
+          protocolCheckWireSchema(parameter.type, 8, 32, 8192);
+        }
+        protocolCheckWireSchema(fn.result, 8, 32, 8192);
+      }
+      need(protocolUtf8Bytes(JSON.stringify(contract)) <= 16384, 'Contract UTF-8 byte bound');
+    }
+    need(protocolUtf8Bytes(JSON.stringify(contracts)) <= 32768, 'Catalogue UTF-8 byte bound');
+    return contracts;
+  }
+  function publishCatalogue(text) {
+    const next = checkedCatalogue(text);
+    // The compiled transition checks lifetime and replaces its typed array. Only
+    // after it succeeds does the refresh mechanism retain the new metadata.
+    publicProtocol.acceptCatalogue(next);
+    catalogue = next;
+    return null;
   }
   function issueRequest(title, intent, contextId, settings) {
     const frozen = config(settings);
@@ -170,7 +220,8 @@ const char* BRIDGE_JS = R"JS(
         else start(op);
         continue;
       }
-      const m = op.module === 'embedding' ? JSON.parse(__mechanism(op.function, op.args)) :
+      const m = op.module === 'embedding' && op.function === 'refresh' ? {ok:true,value:catalogue} :
+        op.module === 'embedding' ? JSON.parse(__mechanism(op.function, op.args)) :
         {ok:false, code:'UNSUPPORTED_MECHANISM', message:op.module + '/' + op.function};
       if (m.ok) syncReplies.push({id:op.id,ok:true,value:m.value});
       else syncReplies.push({id:op.id,ok:false,error:failure(m.code,m.message)});
@@ -214,13 +265,14 @@ const char* BRIDGE_JS = R"JS(
     if (r && r.done) {
       publicResults.delete(key);
       if (r.error) return JSON.stringify({ ok: false, code: r.error.code, message: r.error.message });
-      return JSON.stringify({ ok: true, value: r.value });
+      return JSON.stringify({ ok: true, value: protocolPlain(r.value) });
     }
     return "";
   };
   globalThis.__doCall = function (key, name, argsJson) {
-    if (name === 'cancelGeneration' || name === 'prepareGeneration') {
+    if (name === 'cancelGeneration' || name === 'prepareGeneration' || name === 'publishCatalogue') {
       const result = () => {
+        if (name === 'publishCatalogue') return publishCatalogue(argsJson);
         const args = JSON.parse(argsJson);
         if (name === 'cancelGeneration') return protocolInvoke('cancel', args);
         const frozen = config(args[4]);
@@ -392,10 +444,6 @@ struct NativeMechanisms {
         g_compiledModules.erase(id);
       }
       return "null";
-    }
-    if (fn == "refresh") {
-      // This production slice has no capability-disclosure producer.
-      return "[]";
     }
     if (fn == "events") {
       std::string cursor = jsString(env, arrAt(env, args, 1));

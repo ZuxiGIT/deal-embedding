@@ -1,4 +1,4 @@
-export { ApplicationProtocol, Experience, GenerationContext, GenerationRequest, Session, Source, UiSnapshot, SessionUpdate, WireField, WireType, WireFieldJson, WireTypeJson, ProtocolFailure } from './src/main/ets/ApplicationProtocol';
+export { ApplicationProtocol, Experience, GenerationContext, GenerationRequest, Session, Source, UiSnapshot, SessionUpdate, WireField, WireType, WireFieldJson, WireTypeJson, CapabilityParameter, CapabilityFunction, CapabilityContract, ProtocolFailure } from './src/main/ets/ApplicationProtocol';
 export { EmbeddingHost } from './src/main/ets/EmbeddingHost';
 export { NativeTree } from './src/main/ets/NativeTree';
 export { NativeOwner, ExecutionWeb } from './src/main/ets/ExecutionWeb';

@@ -15,6 +15,9 @@ globalThis.publicProtocol = (() => {
   async function prepared(name,args){const result=await native(name,args);try{active();}catch(error){control('release',[result.experience]);throw error;}return retain(result.experience,result.source);}
   return {
     bootstrap(input,compiled){controller=compiled;observation=copy(input.health);for(const item of input.saved)retain(item.experience,item.source,true);},
+    // Trusted local publication and native refresh share the same typed controller
+    // transition. The platform validates the entire proposal before calling this.
+    acceptCatalogue(contracts){active();policy('refresh',protocolRecord('[@$external/embedding/CapabilityContract]',contracts));},
     invoke(name,args,convert){
       active();let result;
       switch(name){
@@ -45,7 +48,7 @@ globalThis.publicProtocol = (() => {
         case 'close':policy('session',args[0].id);result=native('close',args).then(()=>policy('closed',args[0].id));break;
         case 'saved':result=protocolPlain(policy(name));break;
         case 'forget':result=native(name,[protocolPlain(policy('forgettable',args[0].id))]).then(()=>policy('forgotten',args[0].id));break;
-        case 'refresh':result=native(name,args).then(c=>{policy('refresh',protocolRecord('[@$external/embedding/CapabilityContract]',c));return copy(c);});break;
+        case 'refresh':result=native(name,args).then(c=>{publicProtocol.acceptCatalogue(c);return copy(c);});break;
         case 'grant':case 'revoke':result=policy('permission',args[0],name==='grant');break;
         case 'permissionIdentity':result=policy(name);break;
         case 'health':result=copy(observation);break;
