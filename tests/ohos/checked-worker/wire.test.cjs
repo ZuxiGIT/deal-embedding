@@ -1,0 +1,264 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const test = require('node:test');
+const { execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+
+// Require the named immutable local-candidate snapshot, not compiler.cjs's
+// prior checkpoint or the production dependency selector. Verify the bytes
+// before loading even the compiler's host-only adapter.
+assert.equal(process.env.DEAL_NATIVE_TEST_MODE, 'local-candidate');
+const { DEAL_NATIVE_COMPILER_ROOT: deal, DEAL_NATIVE_UI_ROOT: ui,
+  DEAL_NATIVE_CHECKED_COMMIT_REPOSITORY: commitRepository } = process.env;
+for (const [checkout, repository, revision] of [
+  [deal, commitRepository, process.env.DEAL_NATIVE_CHECKED_COMPILER_REVISION],
+  [ui, process.env.DEAL_NATIVE_CHECKED_UI_REPOSITORY, process.env.DEAL_NATIVE_CHECKED_UI_REVISION]]) {
+  assert.ok(checkout && repository && path.isAbsolute(checkout) && path.isAbsolute(repository));
+  assert.match(revision, /^[0-9a-f]{40}$/);
+  assert.equal(fs.realpathSync(checkout), checkout);
+  const entries = execFileSync('git', ['--no-optional-locks', '-C', repository,
+    'ls-tree', '-r', '-z', revision], { encoding: 'utf8' }).split('\0').filter(Boolean);
+  assert.ok(entries.length > 0);
+  for (const entry of entries) {
+    const [metadata, name] = entry.split('\t');
+    const [mode, kind, id] = metadata.split(' ');
+    assert.ok(mode === '100644' || mode === '100755');
+    assert.equal(kind, 'blob');
+    const file = path.join(checkout, name);
+    assert.equal(fs.realpathSync(file), file);
+    const bytes = fs.readFileSync(file);
+    assert.equal(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'), id, name);
+  }
+  const actual = fs.readdirSync(checkout, { recursive: true, withFileTypes: true })
+    .filter(entry => !entry.isDirectory()).map(entry => path.relative(checkout, path.join(entry.parentPath, entry.name)))
+    .filter(name => !(checkout === repository && (name === '.git' || name.startsWith('.git' + path.sep))));
+  assert.deepEqual(actual.sort(), entries.map(entry => entry.split('\t')[1]).sort());
+}
+const root = path.resolve(__dirname, '../../..');
+const read = file => fs.readFileSync(file, 'utf8');
+const { transpileSource } = require(path.join(deal, 'arkts/host-loader.cjs'));
+function load(relative) {
+  const file = path.join(root, 'ohos', relative);
+  const module = { exports: {} };
+  vm.compileFunction(transpileSource(read(file), file), ['require', 'module', 'exports'])(specifier => {
+    if (specifier === './CompileWorkerWire') return load('embedding/src/main/ets/CompileWorkerWire.ets');
+    const prefix = './deal-compiler/';
+    assert.ok(specifier.startsWith(prefix), specifier);
+    return require(path.join(deal, 'arkts/src', specifier.slice(prefix.length) + '.ets'));
+  }, module, module.exports);
+  return module.exports;
+}
+const { compileCheckedWorkerRequest } = load('checked-worker/CheckedCompileWorkerWire.ets');
+const { compileCandidateWire } = load('embedding/src/main/ets/CompileWorkerWire.ets');
+const [app, view] = read(path.join(root, 'tests/android/TargetTransportChecks.kt')).split('"""')
+  .filter((_, i) => i === 1 || i === 3).map(text => text.trim() + '\n');
+const dealui = view.replace('"./experience"', '"./app"');
+const effectView = dealui.replace('ui.NumberField(label:"Value",value:state.value,minimum:0,maximum:99,onChange:',
+  'ui.Button(text:"Change",value:7,onClick:');
+const pack = read(path.join(root, 'ui/platform.dealui-pack'));
+const graphics = read(path.join(root, 'api/graphics.d.deal'));
+const runtime = read(path.join(deal, 'deal/runtime.js'));
+const framework = Object.fromEntries(fs.readdirSync(path.join(ui, 'ui')).filter(n => n.endsWith('.deal'))
+  .sort().map(file => [file.slice(0, -5), read(path.join(ui, 'ui', file))]));
+
+function frozenInputs(source = app) {
+  const input = { modules: { app: source }, sourceFiles: { app: 'app.deal' }, externals: {},
+    externalSourceFiles: {}, frameworkModules: {}, importTargets: { 'app.deal': {} },
+    entryDeclarationSpecifiers: {}, pack };
+  for (const [name, text] of Object.entries(framework)) {
+    const file = `ui/${name}.deal`;
+    input.modules['ui.' + name] = text;
+    input.sourceFiles['ui.' + name] = file;
+    input.frameworkModules[name] = file;
+    input.importTargets[file] = {};
+  }
+  input.importTargets['ui/reconcile.deal']['./core'] = 'ui/core.deal';
+  return input;
+}
+
+function run(input, view = dealui, deal = input.modules.app, reqId = 'c41') {
+  const request = JSON.stringify({ reqId, deal, dealui: view, assets: JSON.stringify(input) });
+  const reply = JSON.parse(compileCheckedWorkerRequest(request));
+  assert.deepEqual(Object.keys(reply), ['reqId', 'resultJson']);
+  assert.equal(reply.reqId, reqId);
+  const parsed = JSON.parse(reply.resultJson);
+  for (const forbidden of ['result', 'fixtureJs', 'manifest', 'schema', 'candidateId', 'accepted']) {
+    assert.equal(Object.hasOwn(parsed, forbidden), false);
+  }
+  return parsed;
+}
+
+function artifactExports(reply) {
+  assert.equal(reply.stage, 'checked-artifacts', JSON.stringify(reply.diagnostics ?? reply));
+  assert.deepEqual(reply.diagnostics, { version: 3, status: 'accepted', files: [], diagnostics: [] });
+  assert.equal(reply.artifacts.some(m => /checkpoint-schema/.test(m.sourcePath)), false);
+  assert.match(reply.checkpointSchemaJs, /^"use strict";\nmodule\.exports=/);
+  const schema = JSON.parse(reply.checkpointSchemaJs.slice('"use strict";\nmodule.exports='.length, -2));
+  assert.ok(schema.elements.includes('unknown'));
+  assert.ok(Object.hasOwn(schema.classes, 'Error'));
+  const context = vm.createContext({});
+  vm.runInContext(read(path.join(root, 'android/assets/embedding/bindings/sandbox.js')), context);
+  context.factories = {};
+  for (const artifact of [...reply.artifacts, { sourcePath: 'deal/runtime.js', js: runtime }]) {
+    context.factories[artifact.sourcePath] = vm.runInContext('(function(require,module,exports,process,console){\n'
+      + artifact.js + '\n})', context);
+  }
+  return context.dealLoad(context.factories, 'experience_entry.js', 'app.js');
+}
+
+function refused(reply, detail, reason = 'checked-compile-failed') {
+  assert.equal(reply.stage, 'checked-refused');
+  assert.equal(reply.reason, reason);
+  assert.match(reply.detail, detail);
+  assert.equal(Object.hasOwn(reply, 'artifacts'), false);
+  assert.equal(Object.hasOwn(reply, 'checkpointSchemaJs'), false);
+  assert.equal(Object.hasOwn(reply, 'diagnostics'), false);
+}
+
+function withGraphics() {
+  const source = 'import * as graphics from "embedding/graphics";\n' + app + `
+export class Completed { pointer: graphics.Pointer; }
+// @ui-effect
+export async function complete(state: AppState, action: Change): Promise<Completed> {
+  return {pointer: {phase: "up", id: action.value, x: 0, y: 0}};
+}
+// @ui-update
+export function applyCompletion(state: AppState, action: Completed): AppState {
+  return {value: action.pointer.id};
+}
+`;
+  const input = frozenInputs(source);
+  input.externals['embedding/graphics'] = graphics;
+  input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.entryDeclarationSpecifiers['contracts/graphics.d.deal'] = 'embedding/graphics';
+  input.importTargets['app.deal']['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.importTargets['contracts/graphics.d.deal'] = {};
+  return input;
+}
+
+test('correlated checked artifacts execute genuine numeric checker exports, never admit', () => {
+  const input = frozenInputs();
+  const reply = run(input);
+  const { entry } = artifactExports(reply);
+  assert.deepEqual(reply.artifacts.map(m => m.modulePath).sort(),
+    ['experience_entry', ...Object.keys(input.modules)].sort());
+  const initial = entry.bridgeInitialState.$f();
+  assert.equal(entry.checkHandlerCount.$f(), 1);
+  const sample = entry.checkAction_0.$f();
+  assert.equal(sample.slot, -1);
+  assert.equal(entry.nextState.$f(initial, sample).value, 1);
+  assert.equal(initial.value, 3);
+  const tree = entry.initial.$f(initial, entry.initialStore.$f()).tree;
+  assert.equal(tree.component, 'ui.Column');
+  assert.equal(tree.children[0].component, 'ui.NumberField');
+  assert.equal(entry.payloadType_0.$f(), 'number');
+  assert.equal(entry.bridgeSchemaDigest, undefined);
+});
+
+test('real external nominal completion uses selected declaration and application provider bytes', () => {
+  const input = withGraphics();
+  const key = 'ui.values';
+  input.modules.app = 'import * as fmt from "./ui/values";\n' + input.modules.app
+    .replace('return {value: action.pointer.id};', 'return {value: action.pointer.id + fmt.addend()};');
+  input.modules[key] += '\nexport function addend(): number { return 11; }\n';
+  input.importTargets['app.deal']['./ui/values'] = 'ui/values.deal';
+  const { entry } = artifactExports(run(input, effectView));
+  assert.equal(entry.checkHandlerCount.$f(), 2);
+  const sample = entry.checkAction_1.$f();
+  assert.equal(sample.slot, -1);
+  const pointer = sample.nominal1.pointer;
+  assert.deepEqual([pointer.phase, pointer.id, pointer.x, pointer.y], ['12', 1, 1, 1]);
+  assert.equal(entry.nextState.$f(entry.bridgeInitialState.$f(), sample).value, 12);
+});
+
+test('selected framework bytes are used both in original modules and flattened entry', () => {
+  const input = frozenInputs();
+  input.modules['ui.core'] += '\nexport function frameworkMarker(): number { return 17; }\n';
+  input.modules['ui.reconcile'] += '\nexport function frameworkConsumer(): number { return core.frameworkMarker(); }\n';
+  const reply = run(input);
+  artifactExports(reply);
+  assert.match(reply.artifacts.find(m => m.modulePath === 'experience_entry').js, /frameworkConsumer/);
+  assert.match(reply.artifacts.find(m => m.modulePath === 'ui.reconcile').js, /frameworkConsumer/);
+  input.modules['alternate.core'] = input.modules['ui.core'];
+  input.sourceFiles['alternate.core'] = 'alternate/core.deal';
+  input.importTargets['alternate/core.deal'] = {};
+  input.frameworkModules.core = 'alternate/core.deal';
+  refused(run(input), /Inconsistent flattened framework import/);
+  input.frameworkModules.core = 'ui/core.deal';
+  input.importTargets['ui/reconcile.deal']['./core'] = 'alternate/core.deal';
+  refused(run(input), /Import provider mismatch/);
+  input.importTargets['ui/reconcile.deal']['./core'] = 'ui/core.deal';
+  input.modules['ui.reconcile'] = input.modules['ui.reconcile'].replace('core.frameworkMarker()', 'core .frameworkMarker()');
+  refused(run(input), /Unsupported flattened framework namespace reference/);
+});
+
+test('rejects mismatched application/declaration identities and missing or surplus edges', () => {
+  const input = withGraphics();
+  refused(run(input, dealui, app), /application, pack or unit inventory/);
+  input.entryDeclarationSpecifiers['contracts/graphics.d.deal'] = 'host/other';
+  refused(run(input), /Entry declaration provider mismatch/);
+  input.entryDeclarationSpecifiers = {};
+  refused(run(input, effectView), /Missing nominal declaration/, 'ui-diagnostic-v3-unavailable');
+  input.importTargets['app.deal']['embedding/graphics'] = 'ui/core.deal';
+  refused(run(input), /Import provider mismatch/);
+  input.importTargets['app.deal']['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.importTargets['app.deal']['./unused'] = 'ui/core.deal';
+  refused(run(input), /Unused import selection/);
+});
+
+test('no registry-only fallback or generated-entry dependency', () => {
+  const input = withGraphics();
+  input.hostDecls = input.externals;
+  input.externals = {};
+  input.externalSourceFiles = {};
+  input.entryDeclarationSpecifiers = {};
+  delete input.importTargets['contracts/graphics.d.deal'];
+  refused(run(input), /Import provider mismatch/);
+  const stale = frozenInputs('import * as gen from "./experience_entry";\n' + app);
+  stale.importTargets['app.deal']['./experience_entry'] = 'experience_entry.deal';
+  refused(run(stale), /Import provider mismatch/);
+  const legacyAssets = { pack, framework, hostDecls: { 'embedding/graphics': graphics }, std: {} };
+  refused(run(legacyAssets, dealui, app), /Expected object: modules/);
+});
+
+test('preserves full source v3 diagnostics and refuses a strict UI error without v3', () => {
+  const bad = app + Array.from({ length: 36 }, (_, i) =>
+    `\nfunction f${i}(): number { return missing${i}; }`).join('');
+  const reply = run(frozenInputs(bad));
+  assert.equal(reply.stage, 'checked-source-rejected');
+  assert.equal(reply.diagnostics.version, 3);
+  assert.equal(reply.diagnostics.status, 'rejected');
+  assert.ok(reply.diagnostics.diagnostics.length >= 36);
+  assert.equal(Object.hasOwn(reply.diagnostics, 'truncated'), false);
+  assert.equal(Object.hasOwn(reply, 'artifacts'), false);
+  for (const diag of reply.diagnostics.diagnostics) {
+    assert.equal(reply.diagnostics.files[diag.range.file].file, 'app.deal');
+    assert.ok(diag.responsibility);
+  }
+  refused(run(frozenInputs(), dealui.replace('state.value', 'state.missing')),
+    /missing/, 'ui-diagnostic-v3-unavailable');
+});
+
+test('bounds and invalid outer ids fail before compilation', () => {
+  const input = frozenInputs();
+  refused(run(input, ''), /input limit/, 'input-bounds');
+  input.pack += '🙂'.repeat(66000);
+  refused(run(input), /input limit/, 'input-bounds');
+  assert.throws(() => compileCheckedWorkerRequest('{"reqId":0}'), /request id/);
+});
+
+test('legacy generation still runs independently without checked exports', () => {
+  const legacy = JSON.parse(compileCandidateWire(app, dealui,
+    JSON.stringify({ pack, framework, hostDecls: {}, std: {}, runtime })));
+  assert.equal(legacy.stage, 'compiled');
+  assert.equal(legacy.result.diagnostics.status, 'accepted');
+  assert.equal(legacy.result.internalError, null);
+  assert.doesNotMatch(legacy.result.source, /export function check(?:HandlerCount|Action_)/);
+  const bad = JSON.parse(compileCandidateWire(app, dealui.replace('state.value', 'state.missing'),
+    JSON.stringify({ pack, framework, hostDecls: {}, std: {}, runtime })));
+  assert.equal(bad.stage, 'ui-failed');
+  assert.ok(bad.diagnostics.length > 0);
+});

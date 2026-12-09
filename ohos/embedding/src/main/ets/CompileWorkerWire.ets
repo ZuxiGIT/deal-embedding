@@ -17,7 +17,7 @@ import { TokenType } from './deal-compiler/ast/token-type';
 import { Lexer } from './deal-compiler/lexer/lexer';
 import { TemplateScanner } from './deal-compiler/lexer/template-scanner';
 
-function wireByteLength(text: string): number {
+export function wireByteLength(text: string): number {
   let bytes = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
@@ -137,7 +137,7 @@ class WireAssets {
   }
 }
 
-class WireDescriptor {
+export class WireDescriptor {
   moduleRootText: string;
   outputRoot: string;
   modules: Record<string, string>;
@@ -145,6 +145,8 @@ class WireDescriptor {
   externals: Record<string, string>;
   languageVersion?: string;
   entryModule?: string;
+  externalSourceFiles?: Record<string, string>;
+  resolvedImportTargets?: Record<string, Record<string, string>>;
 
   constructor(moduleRootText: string, outputRoot: string, modules: Record<string, string>,
               sourceFiles: Record<string, string>, externals: Record<string, string>,
