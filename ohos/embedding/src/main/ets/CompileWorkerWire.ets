@@ -143,14 +143,23 @@ class WireDescriptor {
   modules: Record<string, string>;
   sourceFiles: Record<string, string>;
   externals: Record<string, string>;
+  languageVersion?: string;
+  entryModule?: string;
 
   constructor(moduleRootText: string, outputRoot: string, modules: Record<string, string>,
-              sourceFiles: Record<string, string>, externals: Record<string, string>) {
+              sourceFiles: Record<string, string>, externals: Record<string, string>,
+              entryModule?: string) {
     this.moduleRootText = moduleRootText;
     this.outputRoot = outputRoot;
     this.modules = modules;
     this.sourceFiles = sourceFiles;
     this.externals = externals;
+    // Only executable compilation has a selected entry. Partial-source
+    // diagnostic inspection retains its existing descriptor contract.
+    if (entryModule !== undefined) {
+      this.languageVersion = '1.6';
+      this.entryModule = entryModule;
+    }
   }
 }
 
@@ -182,7 +191,7 @@ function compilerSourceMask(source: string): string {
   return source.replace(/^(\s*)\/\/ @(ui-(?:update|effect|effect-policy|effect-failure))(\s*)$/gm, '$1//  $2$3');
 }
 
-function sourceProject(deal: string, assets: WireAssets): WireDescriptor {
+function sourceProject(deal: string, assets: WireAssets, entryModule?: string): WireDescriptor {
   const modules: Record<string, string> = { 'app': compilerSourceMask(deal) };
   const files: Record<string, string> = { 'app': 'app.deal' };
   const names = Object.keys(assets.framework);
@@ -190,7 +199,7 @@ function sourceProject(deal: string, assets: WireAssets): WireDescriptor {
     modules['ui.' + names[i]] = assets.framework[names[i]];
     files['ui.' + names[i]] = 'ui/' + names[i] + '.deal';
   }
-  return new WireDescriptor('src', 'out', modules, files, assets.hostDecls);
+  return new WireDescriptor('src', 'out', modules, files, assets.hostDecls, entryModule);
 }
 
 function referencesGeneratedAccessor(source: string): boolean {
@@ -320,7 +329,7 @@ function compileCandidate(deal: string, dealui: string, assetsJson: string): str
   if (dealui.length === 0) {
     const compiled = compiledReport(JSON.parse(compileProjectJson(JSON.stringify(
       new WireDescriptor('Main', 'out', { 'Main': deal },
-        { 'Main': 'Main/Main.deal' }, assets.hostDecls)))) as Record<string, Object | null>);
+        { 'Main': 'Main/Main.deal' }, assets.hostDecls, 'Main')))) as Record<string, Object | null>);
     return '{"stage":"compiled","result":' + JSON.stringify({
       source: null, augmentation: null,
       profile: compiled['profile'], diagnostics: compiled['diagnostics'],
@@ -345,7 +354,7 @@ function compileCandidate(deal: string, dealui: string, assetsJson: string): str
       './platform.dealui-pack', assets.pack, framework)) as Record<string, Object | null>;
     return rejectedUi(deal, assets, inspected, genDiags, gen['truncated'] === true);
   }
-  const descriptor = sourceProject(deal, assets);
+  const descriptor = sourceProject(deal, assets, 'experience_entry');
   descriptor.modules['app'] += gen['augmentation'] as string;
   descriptor.modules['experience_entry'] = gen['source'] as string;
   descriptor.sourceFiles['experience_entry'] = 'experience_entry.deal';
