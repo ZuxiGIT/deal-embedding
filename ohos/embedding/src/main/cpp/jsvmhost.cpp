@@ -18,6 +18,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 #ifndef LOG_DOMAIN
 #define LOG_DOMAIN 0x3200
@@ -309,28 +310,56 @@ const char* BRIDGE_JS = R"JS(
     try { return __bootController(application, entries.application); }
     finally { globalThis.dealLoad = load; }
   };
+  // Only the native boot lane can supply these inputs, before bundle evaluation.
+  // Shape/bounds are transport checks; nominal conversion and retention remain
+  // in protocolInitialize and the compiled controller, exactly as on Android.
+  let savedBootstrap;
+  globalThis.__configureSavedBootstrap = function (seed, text) {
+    let saved;
+    try { saved = JSON.parse(text); }
+    catch (_) { return 'INVALID_ARGUMENT: Expected saved inventory JSON'; }
+    if (!Array.isArray(saved)) return 'INVALID_ARGUMENT: Expected saved inventory array';
+    if (saved.length > 256) return 'LIMIT: Saved inventory entry bound';
+    const fields = (value, names) => value !== null && typeof value === 'object' &&
+      Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
+    for (const item of saved) {
+      if (!fields(item, ['experience','source']) || !fields(item.experience, ['id','title','origin','attempts']) ||
+          !fields(item.source, ['deal','dealui']) ||
+          !['id','title','origin'].every(name => typeof item.experience[name] === 'string') ||
+          !Number.isFinite(item.experience.attempts) ||
+          !['deal','dealui'].every(name => typeof item.source[name] === 'string')) {
+        return 'INVALID_ARGUMENT: Expected exact saved inventory records';
+      }
+    }
+    savedBootstrap = {seed, saved};
+    delete globalThis.__configureSavedBootstrap;
+    return '';
+  };
   globalThis.__bootController = function (factories, consumer) {
+    // Transitional empty boot for not-yet-migrated Messenger/candidate hosts
+    // and host oracles. Remove it when registration awaits configured boot.
+    const input = savedBootstrap || {seed:'harness', saved:[]};
+    savedBootstrap = undefined;
+    delete globalThis.__configureSavedBootstrap;
     globalThis.protocolInitialize(factories, consumer, {
-      seed: "harness",
+      seed: input.seed,
       waits: UPDATE_WAITS,
       contracts: [],
       health: { incomplete: false, active: false, code: "", lost: 0 },
       capturing: false,
-      saved: []
+      saved: input.saved
     });
     return "";
   };
 })();
 )JS";
 
-std::atomic<bool> g_jsvmInited{false};
-
-void ensureInit() {
-  if (!g_jsvmInited.exchange(true)) {
-    JSVM_InitOptions initOptions = {0};
-    JSVM_Status initSt = OH_JSVM_Init(&initOptions);
-    OH_LOG_INFO(LOG_APP, "JSVMHOST OH_JSVM_Init status=%{public}d", (int)initSt);
-  }
+bool initJsvm() {
+  JSVM_InitOptions initOptions = {0};
+  JSVM_Status initSt = OH_JSVM_Init(&initOptions);
+  OH_LOG_INFO(LOG_APP, "JSVMHOST OH_JSVM_Init status=%{public}d", (int)initSt);
+  // OH_JSVM_Init documents GENERIC_FAILURE as already initialized in this process.
+  return initSt == JSVM_OK || initSt == JSVM_GENERIC_FAILURE;
 }
 
 std::string jsString(JSVM_Env env, JSVM_Value v) {
@@ -628,7 +657,47 @@ struct VmLocals {
 
 JSVM_Value retireGenerationCallback(JSVM_Env env, JSVM_CallbackInfo info);
 
-bool bootHost(VmHost& host, std::string& err) {
+// Snapshot by value: never hold an ArkTS value or reference on the JSVM lane.
+struct SavedBootstrap {
+  AsyncOwner completion;
+  std::u16string json;
+  const char* inputError = nullptr;
+};
+// Bound the copied UTF-16 transport before allocation. No UTF-8 transcoding
+// between the registry's JSON.stringify and the JSVM JSON.parse.
+constexpr size_t MAX_SAVED_BOOTSTRAP_UNITS = 8 * 1024 * 1024;
+
+bool installSavedBootstrap(JSVM_Env env, JSVM_Value global, const std::u16string& json, std::string& err) {
+  unsigned char entropy[16];
+  if (getentropy(entropy, sizeof(entropy)) != 0) {
+    err = "HOST_FAILED: Could not issue controller seed";
+    return false;
+  }
+  char seed[sizeof(entropy) * 2];
+  constexpr char hex[] = "0123456789abcdef";
+  for (size_t i = 0; i < sizeof(entropy); ++i) {
+    seed[i * 2] = hex[entropy[i] >> 4];
+    seed[i * 2 + 1] = hex[entropy[i] & 15];
+  }
+  JSVM_Value configure = nullptr, result = nullptr, args[2] = {nullptr, nullptr};
+  if (OH_JSVM_GetNamedProperty(env, global, "__configureSavedBootstrap", &configure) != JSVM_OK ||
+      OH_JSVM_CreateStringUtf8(env, seed, sizeof(seed), &args[0]) != JSVM_OK ||
+      OH_JSVM_CreateStringUtf16(env, json.data(), json.size(), &args[1]) != JSVM_OK ||
+      OH_JSVM_CallFunction(env, global, configure, 2, args, &result) != JSVM_OK) {
+    err = "HOST_FAILED: Could not stage saved inventory";
+    return false;
+  }
+  size_t len = 0;
+  if (OH_JSVM_GetValueStringUtf8(env, result, nullptr, 0, &len) != JSVM_OK) {
+    err = "HOST_FAILED: Saved inventory staging result unavailable";
+    return false;
+  }
+  if (len == 0) return true;
+  err = jsString(env, result);  // Only fixed transport messages from BRIDGE_JS.
+  return false;
+}
+
+bool bootHost(VmHost& host, SavedBootstrap& saved, std::string& err, std::string& rejection) {
   JSVM_Status st = OH_JSVM_CreateVM(nullptr, &host.vm.vm);
   if (st != JSVM_OK) { err = "CreateVM status=" + std::to_string((int)st); return false; }
   st = OH_JSVM_OpenVMScope(host.vm.vm, &host.vm.vmScope);
@@ -670,7 +739,13 @@ bool bootHost(VmHost& host, std::string& err) {
   }
 
   if (runScriptSource(env, BRIDGE_JS, &err) != JSVM_OK) { err = "bridge " + err; return false; }
-
+  if (saved.completion) {
+    JsHandles savedHandles(env);
+    if (!savedHandles) { err = "OpenHandleScope(saved inventory)"; return false; }
+    const bool staged = installSavedBootstrap(env, global, saved.json, rejection);
+    std::u16string().swap(saved.json);
+    if (!staged) return false;
+  }
 
   if (runScriptSource(env, embedding_native::generation_session, &err) != JSVM_OK) {
     err = "generation-session " + err; return false;
@@ -710,7 +785,7 @@ bool bootHost(VmHost& host, std::string& err) {
 // ---- Host thread: single owner of the VM ----
 //
 // One mutex guards all cross-thread state: the command queue (sync tasks),
-// pending async calls, the ArkTS reply queue, boot status and stop flag.
+// pending async calls, the ArkTS reply queue, bootstrap ownership/status and stop flag.
 
 struct SyncTask {
   std::string name;
@@ -739,7 +814,7 @@ std::mutex g_mtx;
 std::condition_variable g_cv;
 bool g_hostBooted = false;
 bool g_stop = false;
-std::atomic<bool> g_hostStarted{false};
+bool g_hostStarted = false;  // startup claimed, even before a worker exists or on failure
 std::thread g_hostThread;
 
 std::deque<Command> g_commands;
@@ -1088,25 +1163,55 @@ void failQueuedCommands(const std::string& error) {
   }
 }
 
-void hostThreadMain() {
-  ensureInit();
-  g_host = std::make_unique<VmHost>();
-  std::string err;
-  bool ok = bootHost(*g_host, err);
-  {
-    std::lock_guard<std::mutex> lk(g_mtx);
-    if (!ok) {
-      g_bootError = err.empty() ? "Host boot failed" : err;
-      failQueuedCommands(g_bootError);
+void initializeHost(SavedBootstrap saved) {
+  std::string err, rejection;
+  bool ok = false;
+  if (saved.inputError) {
+    rejection = saved.inputError;
+  } else {
+    try {
+      if (initJsvm()) {
+        g_host = std::make_unique<VmHost>();
+        ok = bootHost(*g_host, saved, err, rejection);
+      } else {
+        err = "JSVM initialization failed";
+      }
+    } catch (...) {
+      err = "Native host boot failed";
     }
-    g_hostBooted = true;
-    g_cv.notify_all();
   }
+  std::u16string().swap(saved.json);
   if (!ok) {
     retireGenerationRegistration();
     g_host.reset();
   }
+  {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    if (!ok) {
+      // Do not surface exceptions containing private source/metadata. Only the
+      // bridge's fixed validation strings cross the configured boot boundary.
+      if (saved.completion) {
+        g_bootError = rejection.empty() ? "HOST_FAILED: Controller initialization failed" : rejection;
+      } else {
+        g_bootError = err.empty() ? "Host boot failed" : err;
+      }
+      failQueuedCommands(g_bootError);
+    }
+    if (saved.completion) {
+      if (!ok) rejectAsync(saved.completion, g_bootError);
+      else {
+        saved.completion->completionReady = true;
+        if (!postAsyncCompletion(saved.completion)) g_failedCompletions.push_back(saved.completion);
+      }
+      saved.completion.reset();
+    }
+    g_hostBooted = true;
+    g_cv.notify_all();
+  }
+}
 
+void hostThreadMain(SavedBootstrap saved) {
+  initializeHost(std::move(saved));
   for (;;) {
     Command cmd;
     bool hasCmd = false;
@@ -1202,11 +1307,33 @@ void hostThreadMain() {
   g_host.reset();
 }
 
-void ensureHost() {
-  bool expected = false;
-  if (g_hostStarted.compare_exchange_strong(expected, true)) {
-    g_hostThread = std::thread(hostThreadMain);
+// The first starter owns boot, including on failure. Called with g_mtx held
+// by every boot-triggering entry point; configuration and async submission
+// cannot pass one another between reservation, queue insertion and startup.
+const char* const HOST_THREAD_UNAVAILABLE = "HOST_FAILED: Native host thread unavailable";
+
+// Called once after the caller has claimed startup under g_mtx.
+bool startClaimedHostLocked(SavedBootstrap saved) {
+  try {
+    g_hostThread = std::thread(hostThreadMain, std::move(saved));
+    return true;
+  } catch (...) {
+    g_bootError = HOST_THREAD_UNAVAILABLE;
+    g_hostBooted = true;
+    g_cv.notify_all();
+    return false;
   }
+}
+
+bool ensureHostLocked() {
+  if (g_hostStarted) return g_hostThread.joinable();
+  g_hostStarted = true;
+  return startClaimedHostLocked({});
+}
+
+void ensureHost() {
+  std::lock_guard<std::mutex> lk(g_mtx);
+  ensureHostLocked();
 }
 
 std::string napiArgString(napi_env env, napi_value v) {
@@ -1223,6 +1350,14 @@ bool waitForBoot() {
 }
 
 // ---- NAPI surface ----
+
+// No host thread owns this completion. Settle on the originating lane after
+// releasing g_mtx, since NAPI Promise jobs can reenter a native entry point.
+void rejectStartupSubmission(const AsyncOwner& ctx, const std::string& error) {
+  public_async::settle(*ctx, true, &error);
+  std::lock_guard<std::mutex> lock(ctx->lifetime);
+  ctx->producer.release(napi_tsfn_abort);
+}
 
 napi_value Sync(napi_env env, napi_callback_info info) {
   size_t argc = 2;
@@ -1281,6 +1416,7 @@ napi_value Async(napi_env env, napi_callback_info info) {
 
   static std::atomic<long> keySeq{0};
   std::string key = "k" + std::to_string(++keySeq);
+  std::string startupError;
   {
     std::lock_guard<std::mutex> lk(g_mtx);
     Command cmd;
@@ -1290,9 +1426,84 @@ napi_value Async(napi_env env, napi_callback_info info) {
     cmd.argsJson = argsJson;
     cmd.ctx = ctx;
     ctx->enqueued = std::chrono::steady_clock::now();
-    enqueueAsync(std::move(cmd));
+    if (ensureHostLocked()) {
+      enqueueAsync(std::move(cmd));
+      return promise;
+    }
+    // A configured starter can own startup before it has a worker. Callers
+    // must await the configuration barrier; never create a fallback worker.
+    startupError = g_bootError.empty() ? "HOST_FAILED: Controller startup submission in progress" : g_bootError;
   }
-  ensureHost();
+  rejectStartupSubmission(ctx, startupError);
+  return promise;
+}
+
+// Only the originating NAPI lane copies the bounded string. The first call
+// consumes startup even if its input is invalid; the host must not retry with
+// an empty inventory. The returned promise is a complete boot barrier.
+napi_value ConfigureSavedBootstrap(napi_env env, napi_callback_info info) {
+  constexpr char alreadyClaimed[] = "ALREADY_INITIALIZED: Controller startup already claimed";
+  constexpr char setupFailed[] = "HOST_FAILED: Saved inventory completion setup failed";
+  bool claimed = false;
+  {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    if (!g_hostStarted && !g_stop) {
+      g_hostStarted = true;
+      claimed = true;
+    }
+  }
+  // Reserve before creating a Promise/TSFN. Their failure path can execute
+  // Promise jobs synchronously, so publish terminal boot status before that
+  // settlement (and do not hold the host mutex while entering NAPI).
+  auto onSetupFailure = [&]() -> const char* {
+    if (!claimed) return alreadyClaimed;
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_bootError = setupFailed;
+    g_hostBooted = true;
+    g_cv.notify_all();
+    return setupFailed;
+  };
+  auto ctx = std::make_shared<AsyncCallContext>();
+  bool ready = false;
+  napi_value promise = public_async::createAsyncCall(env, ctx, ready, onSetupFailure);
+  if (!ready) return promise;
+
+  const char* rejection = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    if (!claimed) {
+      rejection = alreadyClaimed;
+    } else {
+      SavedBootstrap saved;
+      saved.completion = ctx;
+      size_t argc = 2, units = 0;
+      napi_value argv[2] = {nullptr, nullptr};
+      napi_valuetype type = napi_undefined;
+      if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok || argc != 1 ||
+          napi_typeof(env, argv[0], &type) != napi_ok || type != napi_string) {
+        saved.inputError = "INVALID_ARGUMENT: Expected saved inventory JSON string";
+      } else if (napi_get_value_string_utf16(env, argv[0], nullptr, 0, &units) != napi_ok) {
+        saved.inputError = "HOST_FAILED: Could not size saved inventory";
+      } else if (units > MAX_SAVED_BOOTSTRAP_UNITS) {
+        saved.inputError = "LIMIT: Saved inventory UTF-16 transport bound";
+      } else {
+        try {
+          saved.json.resize(units + 1);
+          size_t copied = 0;
+          if (napi_get_value_string_utf16(env, argv[0], saved.json.data(), saved.json.size(), &copied) != napi_ok ||
+              copied != units) {
+            saved.inputError = "HOST_FAILED: Could not copy saved inventory";
+          } else {
+            saved.json.resize(units);
+          }
+        } catch (...) {
+          saved.inputError = "HOST_FAILED: Could not allocate saved inventory snapshot";
+        }
+      }
+      if (!startClaimedHostLocked(std::move(saved))) rejection = HOST_THREAD_UNAVAILABLE;
+    }
+  }
+  if (rejection) rejectStartupSubmission(ctx, rejection);
   return promise;
 }
 
@@ -1506,6 +1717,7 @@ static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
       {"sync", nullptr, Sync, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"async", nullptr, Async, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"configureSavedBootstrap", nullptr, ConfigureSavedBootstrap, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"registerEmbedding", nullptr, RegisterEmbedding, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"deliverMechanism", nullptr, DeliverMechanism, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"registerGeneration", nullptr, RegisterGeneration, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -177,4 +177,19 @@ int main() {
     assert(f.rejects == (which==0 ? 0:1)); assert(f.posts == 0);
     finalize(); finishEnv(); assert(f.releases == (which==4 ? 1:0));
   }
+  // Reserved startup publishes terminal state before a synchronous rejection
+  // can run a job. Full Promise creation failure still notifies the owner.
+  for (int which = 0; which < 3; ++which) {
+    reset(); f.failPromise = which == 0; f.partialPromise = which == 1; f.failTsfn = which == 2;
+    int notified = 0;
+    f.onSettle = [&] { assert(notified == 1); };
+    auto ctx = std::make_shared<AsyncCallContext>();
+    bool ready = true;
+    const auto promise = createAsyncCall(env(), ctx, ready, [&] {
+      assert(f.rejects == 0); ++notified; return "HOST_FAILED: Startup completion setup failed";
+    });
+    assert(!ready && !ctx->deferred && notified == 1);
+    assert((promise != nullptr) == (which != 0) && f.rejects == (which == 0 ? 0 : 1));
+    finalize(); finishEnv();
+  }
 }

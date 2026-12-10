@@ -143,20 +143,25 @@ inline bool postAsyncCompletion(const AsyncOwner& ctx) {
 }
 
 // Keep creation and all synchronous failure cleanup in the originating NAPI
-// call. The caller must not publish the owner until ready is true.
-inline napi_value createAsyncCall(napi_env env, const AsyncOwner& ctx, bool& ready) {
+// call. The caller must not publish the owner until ready is true. A startup
+// caller may publish its terminal state and supply a message before settlement.
+template<class OnSetupFailure>
+inline napi_value createAsyncCall(napi_env env, const AsyncOwner& ctx, bool& ready,
+                                 OnSetupFailure onSetupFailure) {
   ready = false;
   ctx->env = env;
   napi_value promise = nullptr;
   const auto createdPromise = napi_create_promise(env, &ctx->deferred, &promise);
   if (createdPromise != napi_ok || !ctx->deferred || !promise) {
+    const char* failure = onSetupFailure();
     if (ctx->deferred) {
-      settle(*ctx, true);
+      const std::string error = failure ? failure : "";
+      settle(*ctx, true, failure ? &error : nullptr);
       if (promise) return promise;
     }
     bool pending = false;
     if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
-      napi_throw_error(env, nullptr, "Public promise creation failed");
+      napi_throw_error(env, nullptr, failure ? failure : "Public promise creation failed");
     }
     return nullptr;
   }
@@ -178,10 +183,15 @@ inline napi_value createAsyncCall(napi_env env, const AsyncOwner& ctx, bool& rea
       }
     }
   }
-  const std::string error = "Threadsafe function setup failed";
+  const char* failure = onSetupFailure();
+  const std::string error = failure ? failure : "Threadsafe function setup failed";
   settle(*ctx, true, &error);
   ctx->producer.release(napi_tsfn_abort);
   return promise;
+}
+
+inline napi_value createAsyncCall(napi_env env, const AsyncOwner& ctx, bool& ready) {
+  return createAsyncCall(env, ctx, ready, []() -> const char* { return nullptr; });
 }
 
 }  // namespace public_async
