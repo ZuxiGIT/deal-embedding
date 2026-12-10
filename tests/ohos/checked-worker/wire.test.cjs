@@ -121,7 +121,21 @@ function jvmFacts(t, input, view) {
   execFileSync('java', ['-Ddeal.home=' + deal, '--class-path', classpath,
     path.join(__dirname, 'ManifestOracle.java'), project, path.join(project, 'src'), ...externalArgs],
   { encoding: 'utf8', timeout: 60000 });
-  return JSON.parse(read(path.join(project, 'compiler-facts.json')));
+  const output = path.join(project, 'output');
+  const artifacts = fs.readdirSync(output, { recursive: true }).filter(n => n.endsWith('.js'))
+    .map(n => ({ sourcePath: n, js: read(path.join(output, n)) }));
+  const digest = JSON.parse(read(path.join(project, 'bridge-digest.json')));
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(loadArtifacts(artifacts).entry.bridgeSchemaDigest.$f(), digest);
+  return { compilerFacts: JSON.parse(read(path.join(project, 'compiler-facts.json'))), digest };
+}
+
+function compareJvm(t, input, view, reply, entry) {
+  const expected = jvmFacts(t, input, view);
+  assert.deepEqual(reply.compilerFacts, expected.compilerFacts);
+  const actual = entry.bridgeSchemaDigest.$f();
+  assert.equal(actual, expected.digest);
+  return actual;
 }
 
 function artifactExports(reply) {
@@ -133,10 +147,16 @@ function artifactExports(reply) {
   const schema = JSON.parse(reply.checkpointSchemaJs.slice('"use strict";\nmodule.exports='.length, -2));
   assert.ok(schema.elements.includes('unknown'));
   assert.ok(Object.hasOwn(schema.classes, 'Error'));
+  const loaded = loadArtifacts([...reply.artifacts, { sourcePath: 'deal/runtime.js', js: runtime }]);
+  assert.match(loaded.entry.bridgeSchemaDigest.$f(), /^[0-9a-f]{64}$/);
+  return loaded;
+}
+
+function loadArtifacts(artifacts) {
   const context = vm.createContext({});
   vm.runInContext(read(path.join(root, 'android/assets/embedding/bindings/sandbox.js')), context);
   context.factories = {};
-  for (const artifact of [...reply.artifacts, { sourcePath: 'deal/runtime.js', js: runtime }]) {
+  for (const artifact of artifacts) {
     context.factories[artifact.sourcePath] = vm.runInContext('(function(require,module,exports,process,console){\n'
       + artifact.js + '\n})', context);
   }
@@ -181,9 +201,9 @@ test('correlated checked artifacts execute genuine numeric checker exports, neve
   input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
   input.importTargets['contracts/graphics.d.deal'] = {};
   const reply = run(input);
-  assert.deepEqual(reply.compilerFacts, jvmFacts(t, input, dealui));
   assert.deepEqual(reply.compilerFacts.imports, []);
   const { entry } = artifactExports(reply);
+  compareJvm(t, input, dealui, reply, entry);
   assert.deepEqual(reply.artifacts.map(m => m.modulePath).sort(),
     ['experience_entry', ...Object.keys(input.modules)].sort());
   const initial = entry.bridgeInitialState.$f();
@@ -196,7 +216,6 @@ test('correlated checked artifacts execute genuine numeric checker exports, neve
   assert.equal(tree.component, 'ui.Column');
   assert.equal(tree.children[0].component, 'ui.NumberField');
   assert.equal(entry.payloadType_0.$f(), 'number');
-  assert.equal(entry.bridgeSchemaDigest, undefined);
 });
 
 test('real external nominal completion uses selected declaration and application provider bytes', t => {
@@ -207,8 +226,8 @@ test('real external nominal completion uses selected declaration and application
   input.modules[key] += '\nexport function addend(): number { return 11; }\n';
   input.importTargets['app.deal']['./ui/values'] = 'ui/values.deal';
   const reply = run(input, effectView);
-  assert.deepEqual(reply.compilerFacts, jvmFacts(t, input, effectView));
   const { entry } = artifactExports(reply);
+  compareJvm(t, input, effectView, reply, entry);
   assert.equal(entry.checkHandlerCount.$f(), 2);
   const sample = entry.checkAction_1.$f();
   assert.equal(sample.slot, -1);
@@ -232,17 +251,40 @@ export function change(state: AppState, action: Change): AppState { return {z:st
   input.entryDeclarationSpecifiers['contracts/graphics.d.deal'] = 'embedding/graphics';
   input.importTargets['app.deal'] = { './ui/values': 'ui/values.deal', 'embedding/graphics': 'contracts/graphics.d.deal' };
   input.importTargets['contracts/graphics.d.deal'] = {};
-  input.pack += '\n// Distinct issued pack bytes.\n';
-  // An unused supplied declaration does not masquerade as an application import.
-  input.externals['host/unused'] = 'export function unused(): Promise<number>;';
+  const base = run(input);
+  const baseDigest = compareJvm(t, input, dealui, base, artifactExports(base).entry);
+  // An unused supplied declaration does not masquerade as an application import,
+  // but it must contribute to the emitted bridge digest.
+  input.externals['host/unused'] = 'export function unused(): Promise<number>;\r\n';
   input.externalSourceFiles['host/unused'] = 'contracts/unused.d.deal';
   input.importTargets['contracts/unused.d.deal'] = {};
+  const added = run(input);
+  const addedDigest = compareJvm(t, input, dealui, added, artifactExports(added).entry);
+  assert.notEqual(addedDigest, baseDigest);
+  assert.deepEqual(added.compilerFacts, base.compilerFacts);
+  input.externals['host/unused'] += '// Distinct declaration bytes: café 🛰\r\n';
+  const edited = run(input);
+  const editedDigest = compareJvm(t, input, dealui, edited, artifactExports(edited).entry);
+  assert.notEqual(editedDigest, addedDigest);
+  assert.deepEqual(edited.compilerFacts, added.compilerFacts);
+  assert.equal(edited.checkpointSchemaJs, added.checkpointSchemaJs);
+  input.pack += '\n// Distinct issued pack bytes.\n';
   const reply = run(input);
-  artifactExports(reply);
-  assert.deepEqual(reply.compilerFacts, jvmFacts(t, input, dealui));
+  const changedDigest = compareJvm(t, input, dealui, reply, artifactExports(reply).entry);
+  assert.notEqual(changedDigest, editedDigest);
   assert.deepEqual(reply.compilerFacts.imports, ['./ui/values', 'embedding/graphics']);
   assert.deepEqual(reply.compilerFacts.declarations, ['z', 'value', 'a']);
-  assert.notEqual(reply.compilerFacts.issuedPackDigest, createHash('sha256').update(pack).digest('hex'));
+  assert.notEqual(reply.compilerFacts.issuedPackDigest, edited.compilerFacts.issuedPackDigest);
+});
+
+test('relative nominal fields refuse digest generation with the relative worker application path', () => {
+  const input = frozenInputs('import * as model from "./models";\n' + app
+    + '\nclass Private { row?: model.Row; }\n');
+  input.modules.models = 'export class Row { value: number; }\n';
+  input.sourceFiles.models = 'models.deal';
+  input.importTargets['app.deal']['./models'] = 'models.deal';
+  input.importTargets['models.deal'] = {};
+  refused(run(input), /Bridge schema requires an absolute application path for relative nominal import: \.\/models/);
 });
 
 test('selected framework bytes are used both in original modules and flattened entry', () => {
@@ -327,7 +369,7 @@ test('legacy generation still runs independently without checked exports', () =>
   assert.equal(legacy.stage, 'compiled');
   assert.equal(legacy.result.diagnostics.status, 'accepted');
   assert.equal(legacy.result.internalError, null);
-  assert.doesNotMatch(legacy.result.source, /export function check(?:HandlerCount|Action_)/);
+  assert.doesNotMatch(legacy.result.source, /export function (?:check(?:HandlerCount|Action_)|bridgeSchemaDigest)/);
   const bad = JSON.parse(compileCandidateWire(app, dealui.replace('state.value', 'state.missing'),
     JSON.stringify({ pack, framework, hostDecls: {}, std: {}, runtime })));
   assert.equal(bad.stage, 'ui-failed');

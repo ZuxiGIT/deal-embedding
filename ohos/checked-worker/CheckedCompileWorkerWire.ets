@@ -252,8 +252,11 @@ function compileChecked(deal: string, dealui: string, inputsJson: string): strin
     resolved.set(provider, verifyImports(programs.get(file) as ProgramNode, provider, file,
       targets.get(file) as Map<string, string>, providers, externals, resolver));
   });
+  // The bridge digest covers every supplied declaration, including those
+  // omitted from the generated entry's imports. Use the same specifier/file
+  // inventory subsequently passed to the full project compiler.
   const checked = generateUiChecked(UI_FILE, dealui, APP_FILE, PACK_SPECIFIER, pack,
-    new UiGenerationSources(sources, targets, framework, entryDeclarations));
+    new UiGenerationSources(sources, targets, framework, entryDeclarations, externalFiles));
   const generated = checked.generated;
   if (generated === null || checked.diagnostics.length !== 0) {
     return sourceFailure(checked.diagnostics, sources);

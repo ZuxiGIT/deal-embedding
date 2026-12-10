@@ -1,7 +1,11 @@
 import deal.ast.ClassDeclaration;
 import deal.ast.ExportDeclaration;
+import deal.ast.FunctionDeclaration;
 import deal.ast.ImportDeclaration;
+import deal.ast.LiteralExpr;
+import deal.ast.LiteralValue;
 import deal.ast.ProgramNode;
+import deal.ast.ReturnStatement;
 import deal.codegen.jvm.JvmJson;
 import deal.lexer.Lexer;
 import deal.parser.Parser;
@@ -28,6 +32,23 @@ public class ManifestOracle {
 
     private static ProgramNode parse(Path path, String source) {
         return new Parser(new Lexer(source, path.toString()).tokenize().tokens(), path.toString()).parse().program();
+    }
+
+    // Read the JVM producer's generated DEAL export, not a reconstruction
+    // of its schema inputs. The host test also invokes the compiled export.
+    private static String bridgeDigest(ProgramNode generated) {
+        for (var statement : generated.statements()) {
+            if (statement instanceof ExportDeclaration export
+                    && export.declaration() instanceof FunctionDeclaration function
+                    && function.name().equals("bridgeSchemaDigest")
+                    && function.body().statements().size() == 1
+                    && function.body().statements().getFirst() instanceof ReturnStatement returned
+                    && returned.expr().orElseThrow() instanceof LiteralExpr literal
+                    && literal.value() instanceof LiteralValue.StringLiteral digest) {
+                return digest.value();
+            }
+        }
+        throw new IllegalStateException("No generated JVM bridgeSchemaDigest export");
     }
 
     public static void main(String[] args) throws Exception {
@@ -63,6 +84,7 @@ public class ManifestOracle {
         int status = UiCheckpointCompiler.compile(entry, project.resolve("output"), diagnostics);
         if (status != 0) throw new IllegalStateException(Files.readString(diagnostics));
 
+        Files.writeString(project.resolve("bridge-digest.json"), quote(bridgeDigest(parse(entry, generated.source()))) + "\n");
         var metadata = generated.checked().metadata();
         Files.writeString(project.resolve("compiler-facts.json"), "{\"imports\":" + array(imports)
                 + ",\"declarations\":" + array(declarations)
