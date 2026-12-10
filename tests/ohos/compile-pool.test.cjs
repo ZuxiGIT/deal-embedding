@@ -34,6 +34,8 @@ test('all workers run and queued work takes the first available worker',()=>{
  const {host,workers,clock,cleared}=pool();
  for(let i=1;i<=4;i++)host.postCompile(i,'deal-'+i,'view','gen-'+i);
  assert.deepEqual(workers.map(w=>w.jobs.map(j=>j.reqId)),[['c1'],['c2'],['c3']]);assert.deepEqual(host.compileQueue,['c4']);
+ assert.deepEqual(Object.keys(workers[0].jobs[0]),['reqId','deal','dealui','assets']);
+ assert.equal(Object.hasOwn(workers[0].jobs[0],'checked'),false);
  clock.value=600;host.onCompileReply(JSON.stringify({reqId:'c2',workMs:350,resultJson:'{"stage":"compiled","result":{}}'}));
  assert.deepEqual(workers[1].jobs.map(j=>j.reqId),['c2','c4']);assert.equal(host.compilePending.get('c4').startMs,600);
  assert.equal(host.operationTimings.get(2).workMs,350);assert.equal(host.operationTimings.get(2).queueMs,0);assert.equal(host.operationTimings.get(2).worker,2);assert.ok(cleared.includes(2));

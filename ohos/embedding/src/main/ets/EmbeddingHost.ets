@@ -35,16 +35,21 @@ class PendingCompile {
   deal: string;
   dealui: string;
   generationId: string;
+  compileOnly: boolean;
+  assetsJson: string;
   queuedAt: number;
   startMs: number = 0;
   worker: number = -1;
   timer: number = -1;
 
-  constructor(opId: number, deal: string, dealui: string, generationId: string) {
+  constructor(opId: number, deal: string, dealui: string, generationId: string,
+              compileOnly: boolean = false, assetsJson: string = '') {
     this.opId = opId;
     this.deal = deal;
     this.dealui = dealui;
     this.generationId = generationId;
+    this.compileOnly = compileOnly;
+    this.assetsJson = assetsJson;
     this.queuedAt = Date.now();
   }
 }
@@ -219,8 +224,16 @@ export class EmbeddingHost {
   }
 
   private postCompile(opId: number, deal: string, dealui: string, generationId: string): void {
+    this.enqueueCompile(opId, deal, dealui, generationId, '', false);
+  }
+
+  // The single pool owner for both the legacy admission lane and the private
+  // compile-only lane. A compile-only request carries its caller-supplied,
+  // immutable assets document and never reaches storeCompiled/finishChecker.
+  protected enqueueCompile(opId: number, deal: string, dealui: string, generationId: string,
+                           assetsJson: string, compileOnly: boolean): void {
     const reqId = 'c' + (++this.compileSeq).toString();
-    const pending = new PendingCompile(opId, deal, dealui, generationId);
+    const pending = new PendingCompile(opId, deal, dealui, generationId, compileOnly, assetsJson);
     this.compilePending.set(reqId, pending);
     this.compileQueue.push(reqId);
     pending.timer = setTimeout(() => { this.compileTimeout(reqId); }, EmbeddingHost.COMPILE_TIMEOUT_MS);
@@ -249,8 +262,15 @@ export class EmbeddingHost {
       if (pending === undefined) continue;
       let payload = '';
       try {
-        payload = JSON.stringify({ reqId: reqId, deal: pending.deal,
-          dealui: pending.dealui, assets: jsvmhost.getCompileAssets() });
+        let assetsJson = pending.assetsJson;
+        if (assetsJson === '') assetsJson = jsvmhost.getCompileAssets();
+        const request: Record<string, Object | null> = {};
+        request['reqId'] = reqId;
+        request['deal'] = pending.deal;
+        request['dealui'] = pending.dealui;
+        request['assets'] = assetsJson;
+        if (pending.compileOnly) request['checked'] = true;
+        payload = JSON.stringify(request);
       } catch (error) {
         this.rejectCompile(reqId, error instanceof Error ? error.message : 'Compile assets unavailable');
         continue;
@@ -346,8 +366,32 @@ export class EmbeddingHost {
       this.reply(pending.opId, false, null, 'GENERATION_FAILED', 'Compile worker malformed reply');
       return;
     }
+    if (pending.compileOnly) {
+      this.finishCompileOnly(pending, envelope);
+      return;
+    }
     const stage = envelope['stage'] as string;
     this.finishChecker(pending, stage, envelope);
+  }
+
+  // Compilation-only settlement: the checked worker result is delivered as an
+  // opaque bounded envelope. It is never stored, admitted, mounted or treated
+  // as CheckerReply success. The existing request/timer/worker bookkeeping above
+  // is the same one the legacy admission lane uses.
+  private finishCompileOnly(pending: PendingCompile, envelope: Record<string, Object>): void {
+    try {
+      const stage = envelope['stage'];
+      if (typeof stage !== 'string') throw new Error('Checked compile worker reply has no stage');
+      if (stage !== 'checked-artifacts' && stage !== 'checked-source-rejected'
+        && stage !== 'checked-project-rejected' && stage !== 'checked-compiler-failed'
+        && stage !== 'checked-refused') {
+        throw new Error('Unknown checked compile worker stage');
+      }
+      this.reply(pending.opId, true, envelope, '', '');
+    } catch (error) {
+      this.reply(pending.opId, false, null, 'GENERATION_FAILED',
+        error instanceof Error ? error.message : String(error));
+    }
   }
 
   private finishChecker(pending: PendingCompile, stage: string,
@@ -390,7 +434,7 @@ export class EmbeddingHost {
       }
       if (!Array.isArray(result['modules'])) throw new Error('Compiled candidate contains no modules');
       const resultJson = JSON.stringify(result);
-      const candidateId = jsvmhost.storeCompiled(pending.deal, pending.dealui, resultJson);
+      const candidateId: string = jsvmhost.storeCompiled(pending.deal, pending.dealui, resultJson);
       this.reply(pending.opId, true, new CheckerReply(true, candidateId, ''), '', '');
     } catch (error) {
       this.reply(pending.opId, false, null, 'GENERATION_FAILED',
@@ -398,7 +442,7 @@ export class EmbeddingHost {
     }
   }
 
-  private reply(id: number, ok: boolean, value: Object | null, code: string, message: string): void {
+  protected reply(id: number, ok: boolean, value: Object | null, code: string, message: string): void {
     if (id === 0) return;
     const timing = this.operationTimings.get(id) ?? null;
     this.operationTimings.delete(id);
@@ -409,7 +453,15 @@ export class EmbeddingHost {
     }
   }
 
+  // Extension point for a private host lane that is staged only outside the
+  // production package. Production EmbeddingHost leaves it unhandled so the
+  // legacy compile/admission path is unchanged.
+  protected handlePrivateOp(opJson: string): boolean {
+    return false;
+  }
+
   private handleOp(opJson: string): void {
+    if (this.handlePrivateOp(opJson)) return;
     let op: MechanismOp;
     try {
       op = JSON.parse(opJson) as MechanismOp;

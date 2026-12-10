@@ -9,6 +9,8 @@ oh-package-lock.json5
 /embedding/src/main/cpp/controller_bundle.h
 /embedding/src/main/ets/Protocol.ts
 /embedding/src/main/ets/CheckedCompileWorkerWire.ets
+/embedding/src/main/ets/CheckedWorkerInputs.ets
+/embedding/src/main/ets/CheckedEmbeddingHost.ets
 /embedding/src/main/ets/PayloadConsumption.ets
 /embedding/src/main/ets/deal-compiler/
 /embedding/src/main/resources/rawfile/generated/

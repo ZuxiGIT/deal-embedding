@@ -42,12 +42,13 @@ def main():
             shutil.copyfile(ROOT / 'android/assets/embedding/bindings' / name, raw / name)
         resources = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(raw.iterdir())}
         subprocess.run(['python3', TOOLS / 'sync-compiler.py'], check=True)
-        # The opt-in checked worker is package source only in the explicit
-        # nonpublication candidate lane. It is copied next to CompileWorkerWire
-        # so its relative imports use the synchronized compiler. Production
-        # preparation removes a previously staged candidate copy and never
-        # publishes the worker.
-        for name in ('CheckedCompileWorkerWire.ets', 'PayloadConsumption.ets'):
+        # The opt-in checked worker, input helper and private host lane are
+        # package source only in the explicit nonpublication candidate lane.
+        # They are copied next to CompileWorkerWire so their relative imports use
+        # the synchronized compiler. Production preparation removes a previously
+        # staged candidate copy and never publishes them.
+        for name in ('CheckedCompileWorkerWire.ets', 'CheckedWorkerInputs.ets',
+                     'CheckedEmbeddingHost.ets', 'PayloadConsumption.ets'):
             target = MODULE / 'ets' / name
             if provenance['mode'] == 'local-candidate':
                 shutil.copyfile(ROOT / 'ohos/checked-worker' / name, target)
