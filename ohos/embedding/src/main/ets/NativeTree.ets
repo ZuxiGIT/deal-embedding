@@ -41,17 +41,64 @@ function currencySymbol(currency: string): string {
   return currency + ' ';
 }
 
-// Column, Text, Button and NumberField now paint only the pack-v2 contract.
-// Other components remain pending migration. The production transport still admits
-// older prop/event contracts (e.g. Text.value and null Button payloads); it must
-// migrate before these controls can be exercised through the live Session path.
+function textFieldWhitespace(character: string): boolean {
+  const code: number = character.charCodeAt(0);
+  // Exact JVM union used by Kotlin's Char.isWhitespace(): Character.isWhitespace(c)
+  // || Character.isSpaceChar(c). U+001C-U+001F are whitespace; U+0085 and U+FEFF
+  // are not.
+  return (code >= 0x0009 && code <= 0x000D) ||
+    (code >= 0x001C && code <= 0x0020) ||
+    code === 0x00A0 || code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200A) ||
+    code === 0x2028 || code === 0x2029 ||
+    code === 0x202F || code === 0x205F || code === 0x3000;
+}
+
+function textFieldEmail(value: string): boolean {
+  if (value === '') return false;
+  for (let i = 0; i < value.length; i++) {
+    if (textFieldWhitespace(value.charAt(i))) return false;
+  }
+  const at: number = value.indexOf('@');
+  if (at <= 0 || value.indexOf('@', at + 1) >= 0) return false;
+  const domain: string = value.substring(at + 1);
+  return domain !== '' && domain.indexOf('.') >= 0;
+}
+
+// Declared pattern feedback is deferred: an app-authored pattern is not evaluated
+// on the ArkUI thread here. The shared renderer admission still validates the
+// declared expression, and typed input remains the field's value.
+function textFieldRule(value: string, required: boolean, email: boolean, minLength: number,
+                       maxLength: number): string {
+  if (value === '') return required ? 'required' : '';
+  if (email && !textFieldEmail(value)) return 'email';
+  if (minLength > 0 && value.length < minLength) return 'minLength';
+  if (maxLength > 0 && value.length > maxLength) return 'maxLength';
+  return '';
+}
+
+function textFieldInputType(): InputType {
+  // OHOS InputType values that request numeric, email, phone, URL or password keys
+  // also restrict or mask typed text. Literal input must not be filtered, so use
+  // Normal until a nonfiltering hint is verified; keyboardType parity is deferred.
+  return InputType.Normal;
+}
+
+// Column, Text, Button, NumberField, TextField, Toggle and Checkbox now paint only
+// the pack-v2 contract. TextField pattern feedback is deferred until a bounded
+// OHOS matching mechanism is wired and is not evaluated here. Other components
+// remain pending migration. The production transport still admits older prop/event
+// contracts (e.g. Text.value and null Button payloads); it must migrate before these
+// controls can be exercised through the live Session path.
 @Component
 export struct NativeTree {
-  @Prop @Watch('syncNumberDraft') tree: Tree;
+  @Prop @Watch('syncDrafts') tree: Tree;
   @Prop version: number = 0;
   @State private numberDraft: string = '';
   private numberOrigin: string = '';
   private numberIdentity: string = '';
+  @State private textDraft: string = '';
+  private textOrigin: string = '';
   dispatch: (slot: number, version: number, payload: string | number | boolean | null) => void = () => {};
 
   private value(): string {
@@ -162,7 +209,12 @@ export struct NativeTree {
   }
 
   aboutToAppear(): void {
+    this.syncDrafts();
+  }
+
+  private syncDrafts(): void {
     this.syncNumberDraft();
+    this.syncTextDraft();
   }
 
   private syncNumberDraft(): void {
@@ -188,6 +240,57 @@ export struct NativeTree {
     this.numberDraft = raw;
     const value: number | null = numberFieldPayload(raw, this.numberProp('minimum', 0), this.numberProp('maximum', 0));
     if (value !== null) this.fire('onChange', value);
+  }
+
+  private syncTextDraft(): void {
+    if (this.tree.component !== 'ui.TextField') {
+      this.textOrigin = '';
+      this.textDraft = '';
+      return;
+    }
+    const authoritative: string = this.label('value');
+    if (this.textOrigin !== authoritative) {
+      this.textOrigin = authoritative;
+      this.textDraft = authoritative;
+    }
+  }
+
+  private textFieldShown(): string {
+    const authoritative: string = this.label('value');
+    return this.textOrigin === authoritative ? this.textDraft : authoritative;
+  }
+
+  private editText(raw: string): void {
+    // A draft belongs to the authoritative value it was typed against. Keep it
+    // while that value is unchanged, so a rejected dispatch stays visible, and
+    // replace it once the authoritative value identity moves.
+    if (raw === this.textFieldShown()) return;
+    this.textOrigin = this.label('value');
+    this.textDraft = raw;
+    this.fire('onChange', raw);
+  }
+
+  private textFieldFeedbackRule(): string {
+    return textFieldRule(this.textFieldShown(), this.boolValue('required'), this.boolValue('email'),
+      this.numberProp('minLength', 0), this.numberProp('maxLength', 0));
+  }
+
+  private textFieldInvalid(): boolean {
+    return this.textFieldFeedbackRule() !== '';
+  }
+
+  private textFieldMessage(): string {
+    switch (this.textFieldFeedbackRule()) {
+      case 'required': return this.label('requiredMessage');
+      case 'email': return this.label('emailMessage');
+      case 'minLength': return this.label('minLengthMessage');
+      case 'maxLength': return this.label('maxLengthMessage');
+      default: return '';
+    }
+  }
+
+  private textFieldKeyboard(): InputType {
+    return textFieldInputType();
   }
 
   private intValue(name: string): number {
@@ -329,12 +432,25 @@ export struct NativeTree {
         if (this.label('meta') !== '') Text(this.label('meta')).fontSize(12).fontColor('#888888')
         if (this.label('trailing') !== '') Text(this.label('trailing')).fontSize(14)
       }.width('100%').padding(8)
-    } else if (this.tree.component === 'ui.Toggle') {
+    } else if (this.tree.component === 'ui.Toggle' || this.tree.component === 'ui.Checkbox') {
       Row({ space: 8 }) {
-        Toggle({ type: ToggleType.Switch, isOn: this.boolValue('checked') })
-          .onChange(() => this.fire('onChange', this.label('value')))
-        if (this.label('text') !== '') Text(this.label('text')).fontSize(14)
-      }.width('100%')
+        Text(this.label('label'))
+          .fontSize(14)
+          .fontColor(this.tone(this.label('style')))
+          .layoutWeight(1)
+        if (this.tree.component === 'ui.Checkbox') {
+          Checkbox()
+            .select(this.boolValue('checked'))
+            .constraintSize({ minWidth: 48, minHeight: 48 })
+            .accessibilityText(this.accessibilityLabel(this.label('label')))
+            .onChange((checked: boolean): void => this.fire('onChange', checked))
+        } else {
+          Toggle({ type: ToggleType.Switch, isOn: this.boolValue('checked') })
+            .constraintSize({ minWidth: 48, minHeight: 48 })
+            .accessibilityText(this.accessibilityLabel(this.label('label')))
+            .onChange((checked: boolean): void => this.fire('onChange', checked))
+        }
+      }.width('100%').constraintSize({ minHeight: 48 }).alignItems(VerticalAlign.Center)
     } else if (this.tree.component === 'ui.NumberField') {
       Column({ space: 4 }) {
         Text(this.label('label')).fontSize(14).fontColor(this.tone(this.label('style')))
@@ -371,7 +487,32 @@ export struct NativeTree {
         if (this.label('supporting') !== '') Text(this.label('supporting')).fontSize(12).fontColor('#888888')
         if (this.label('error') !== '') Text(this.label('error')).fontSize(12).fontColor('#CC0000')
       }.width('100%')
-    } else if (this.tree.component === 'ui.TextField' || this.tree.component === 'ui.SearchField') {
+    } else if (this.tree.component === 'ui.TextField') {
+      Column({ space: 4 }) {
+        if (this.label('label') !== '') Text(this.label('label')).fontSize(13).fontColor('#666666')
+        if (this.label('style') === 'multiline') {
+          TextArea({ text: this.textFieldShown(), placeholder: this.label('label') })
+            .constraintSize({ minHeight: 96 })
+            .fontSize(16)
+            .borderRadius(12)
+            .border({ width: 1, color: this.textFieldInvalid() ? '#CC0000' : $r('sys.color.comp_divider') })
+            .accessibilityText(this.label('accessibilityLabel'))
+            .onChange((raw: string): void => this.editText(raw))
+        } else {
+          TextInput({ text: this.textFieldShown(), placeholder: this.label('label') })
+            .type(this.textFieldKeyboard())
+            .constraintSize({ minHeight: 48 })
+            .fontSize(16)
+            .borderRadius(12)
+            .border({ width: 1, color: this.textFieldInvalid() ? '#CC0000' : $r('sys.color.comp_divider') })
+            .accessibilityText(this.label('accessibilityLabel'))
+            .onChange((raw: string): void => this.editText(raw))
+        }
+        if (this.textFieldMessage() !== '') {
+          Text(this.textFieldMessage()).fontSize(12).fontColor('#CC0000')
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    } else if (this.tree.component === 'ui.SearchField') {
       Column({ space: 4 }) {
         if (this.label('label') !== '') Text(this.label('label')).fontSize(13).fontColor('#666666')
         TextInput({ text: this.label('value'), placeholder: this.label('label') })
