@@ -158,7 +158,7 @@ function artifactExports(reply) {
   return loaded;
 }
 
-function loadArtifacts(artifacts) {
+function artifactContext(artifacts) {
   const context = vm.createContext({});
   vm.runInContext(read(path.join(root, 'android/assets/embedding/bindings/sandbox.js')), context);
   context.factories = {};
@@ -166,6 +166,11 @@ function loadArtifacts(artifacts) {
     context.factories[artifact.sourcePath] = vm.runInContext('(function(require,module,exports,process,console){\n'
       + artifact.js + '\n})', context);
   }
+  return context;
+}
+
+function loadArtifacts(artifacts) {
+  const context = artifactContext(artifacts);
   return context.dealLoad(context.factories, 'experience_entry.js', 'app.js');
 }
 
@@ -222,6 +227,46 @@ test('correlated checked artifacts execute genuine numeric checker exports, neve
   assert.equal(tree.component, 'ui.Column');
   assert.equal(tree.children[0].component, 'ui.NumberField');
   assert.equal(entry.payloadType_0.$f(), 'number');
+});
+
+test('checked numeric fixture runs and restores using the existing shared UI runtime', () => {
+  const reply = run(frozenInputs());
+  artifactExports(reply);
+  const artifacts = [...reply.artifacts, { sourcePath: 'deal/runtime.js', js: runtime },
+    { sourcePath: 'checkpoint-schema.js', js: reply.checkpointSchemaJs }];
+  function mount(restored) {
+    const context = artifactContext(artifacts);
+    for (const name of ['checkpoint.js', 'session.js']) {
+      vm.runInContext(read(path.join(ui, 'runtime-js', name)), context);
+    }
+    const loaded = context.dealLoad(context.factories, 'experience_entry.js', 'app.js');
+    context.restoredText = restored;
+    context.loaded = loaded;
+    return vm.runInContext('createDealUiSession(loaded.entry, loaded.rt, restoredText === null ? null : JSON.parse(restoredText), () => { throw Error("Unexpected effect"); }, loaded.checkpointSchema)', context);
+  }
+  function control(session) {
+    const snapshot = JSON.parse(session.snapshot());
+    assert.equal(snapshot.fault, '');
+    const props = snapshot.tree.children.find(node => node.component === 'ui.NumberField').props;
+    return { value: props.find(prop => prop.name === 'value').numberValue,
+      slot: props.find(prop => prop.name === 'onChange').actionSlot, version: snapshot.version };
+  }
+  const session = mount(null);
+  const initial = control(session);
+  assert.equal(initial.value, 3);
+  session.dispatch(initial.slot, '7');
+  const changed = control(session);
+  assert.equal(changed.value, 7);
+  assert.ok(changed.version > initial.version);
+  const checkpoint = session.checkpoint();
+  assert.equal(typeof checkpoint, 'string');
+  session.dispose();
+  const restored = mount(checkpoint);
+  const reopened = control(restored);
+  assert.equal(reopened.value, 7);
+  restored.dispatch(reopened.slot, '9');
+  assert.equal(control(restored).value, 9);
+  restored.dispose();
 });
 
 test('compiled worker session bridges match the JVM session reference', t => {
