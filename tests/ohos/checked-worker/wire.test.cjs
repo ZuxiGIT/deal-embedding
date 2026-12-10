@@ -7,6 +7,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const { compileController, plain, tick } = require('../compiled-controller-harness.cjs');
 
 // Require the named immutable local-candidate snapshot, not compiler.cjs's
 // prior checkpoint or the production dependency selector. Verify the bytes
@@ -229,8 +230,9 @@ test('correlated checked artifacts execute genuine numeric checker exports, neve
   assert.equal(entry.payloadType_0.$f(), 'number');
 });
 
-test('checked numeric fixture runs and restores using the existing shared UI runtime', () => {
+function numericSessionFixture() {
   const reply = run(frozenInputs());
+  assert.deepEqual(reply.compilerFacts.imports, []);
   artifactExports(reply);
   const artifacts = [...reply.artifacts, { sourcePath: 'deal/runtime.js', js: runtime },
     { sourcePath: 'checkpoint-schema.js', js: reply.checkpointSchemaJs }];
@@ -244,13 +246,19 @@ test('checked numeric fixture runs and restores using the existing shared UI run
     context.loaded = loaded;
     return vm.runInContext('createDealUiSession(loaded.entry, loaded.rt, restoredText === null ? null : JSON.parse(restoredText), () => { throw Error("Unexpected effect"); }, loaded.checkpointSchema)', context);
   }
-  function control(session) {
-    const snapshot = JSON.parse(session.snapshot());
-    assert.equal(snapshot.fault, '');
-    const props = snapshot.tree.children.find(node => node.component === 'ui.NumberField').props;
-    return { value: props.find(prop => prop.name === 'value').numberValue,
-      slot: props.find(prop => prop.name === 'onChange').actionSlot, version: snapshot.version };
-  }
+  return { mount, source: { deal: app, dealui } };
+}
+
+function numericControl(snapshot) {
+  assert.equal(snapshot.fault, '');
+  const props = snapshot.tree.children.find(node => node.component === 'ui.NumberField').props;
+  return { value: props.find(prop => prop.name === 'value').numberValue,
+    slot: props.find(prop => prop.name === 'onChange').actionSlot, version: snapshot.version };
+}
+
+test('checked numeric fixture runs and restores using the existing shared UI runtime', () => {
+  const { mount } = numericSessionFixture();
+  const control = session => numericControl(JSON.parse(session.snapshot()));
   const session = mount(null);
   const initial = control(session);
   assert.equal(initial.value, 3);
@@ -267,6 +275,110 @@ test('checked numeric fixture runs and restores using the existing shared UI run
   restored.dispatch(reopened.slot, '9');
   assert.equal(control(restored).value, 9);
   restored.dispose();
+});
+
+test('host-only: compiled controller opens, updates and reopens the checked numeric UI', { timeout: 20000 }, async t => {
+  // The checked-worker lane above verified these exact snapshots before the host
+  // compiler loaded. Compile the controller against the same UI and DEAL bytes.
+  const compiled = compileController({ compiler: deal, embedding: root, ui, testFile: __filename,
+    revisions: { compiler: process.env.DEAL_NATIVE_CHECKED_COMPILER_REVISION,
+      ui: process.env.DEAL_NATIVE_CHECKED_UI_REVISION,
+      embedding: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim() } });
+  const h = compiled.harness();
+  const publicValue = value => plain(h.context.protocolPlain(value));
+  assert.equal(h.boot(), '');
+  assert.deepEqual(h.input().contracts, []);
+  const { mount, source } = numericSessionFixture();
+  const experience = { id: 'numeric-fixture', title: 'Numeric fixture', origin: 'supplied', attempts: 1 };
+  const take = (name, args) => {
+    const ops = h.take();
+    assert.deepEqual(ops.map(op => [op.module, op.function]), [['embedding', name]]);
+    if (args !== undefined) assert.deepEqual(ops[0].args, args);
+    return ops[0];
+  };
+
+  // This script answers only the expected mechanism requests. The load result,
+  // store token, current-snapshot cursor and start acknowledgments are fixture
+  // replies, not OHOS admission, native storage or mount/driver implementations.
+  const loading = h.call('load', [experience.title, source.deal, source.dealui]);
+  h.deliver(take('load', [experience.title, source]), { experience, source });
+  assert.deepEqual(publicValue(await loading), experience);
+  assert.deepEqual(publicValue(h.call('source', [experience.id])), source);
+  assert.deepEqual(publicValue(h.call('saved')), []);
+
+  let session;
+  t.after(() => session?.dispose());
+  async function open(checkpoint, savedBefore) {
+    let completed = false;
+    const running = h.call('run', [experience.id]);
+    void running.then(() => { completed = true; }, () => { completed = true; });
+    await tick();
+    const prepare = take('prepareStart');
+    const id = prepare.args[1];
+    assert.deepEqual(prepare.args, [experience, id]);
+    assert.equal(typeof id, 'string');
+    assert.notEqual(id, '');
+    const store = { id: 'fixture-store-' + id, session: id, trace: 'fixture-trace-' + id };
+    session = mount(checkpoint);
+    h.deliver(prepare, store);
+    await tick();
+    const persist = take('persistStart', [store]);
+    assert.deepEqual(publicValue(h.call('saved')), savedBefore, 'a pending save cannot mark the Experience saved');
+    assert.equal(completed, false, 'run awaits persistence');
+    h.deliver(persist, null);
+    await tick();
+    const activate = take('activateStart', [store]);
+    assert.deepEqual(publicValue(h.call('saved')), [experience], 'persistence precedes activation');
+    assert.equal(completed, false, 'run awaits activation');
+    h.deliver(activate, null);
+    assert.equal((await running).id, id);
+    return id;
+  }
+  async function current(id) {
+    const update = h.call('next', [id, '']);
+    const op = take('next', [{ id }, '']);
+    h.deliver(op, { snapshot: JSON.parse(session.snapshot()), cursor: 'fixture-current-' + id });
+    return numericControl((await update).snapshot);
+  }
+  async function close(id) {
+    const closing = h.call('close', [id]);
+    const op = take('close', [{ id }]);
+    session.dispose();
+    session = undefined;
+    h.deliver(op, null);
+    await closing;
+  }
+
+  const first = await open(null, []);
+  assert.equal((await h.call('run', [experience.id])).id, first, 'a live run reuses its Session');
+  assert.deepEqual(h.take(), []);
+  const initial = await current(first);
+  assert.equal(initial.value, 3);
+  const dispatch = h.call('dispatch', [first, initial.slot, '7']);
+  const input = take('dispatch', [{ id: first }, initial.slot, '7']);
+  session.dispatch(input.args[1], input.args[2]);
+  h.deliver(input, null);
+  await dispatch;
+  const changed = await current(first);
+  assert.equal(changed.value, 7);
+  assert.ok(changed.version > initial.version);
+
+  // Retain the actual runtime's checkpoint bytes; the fixture neither projects
+  // an application value nor rebuilds state for the next Session.
+  const checkpoint = session.checkpoint();
+  assert.equal(typeof checkpoint, 'string');
+  assert.ok(checkpoint.length > 0);
+  await close(first);
+  assert.deepEqual(publicValue(h.call('saved')), [experience]);
+  await assert.rejects(h.call('next', [first, '']), error => error.code === 'INVALID_HANDLE');
+  assert.deepEqual(h.take(), [], 'the closed Session cannot reach the mechanism');
+
+  const reopened = await open(checkpoint, [experience]);
+  assert.notEqual(reopened, first, 'the restored Experience has a fresh Session identity');
+  assert.equal((await current(reopened)).value, 7, 'the first reopened snapshot is restored');
+  await close(reopened);
+  assert.deepEqual(h.take(), []);
+  compiled.verifyInputs();
 });
 
 test('compiled worker session bridges match the JVM session reference', t => {
