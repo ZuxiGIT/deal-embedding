@@ -72,3 +72,38 @@ Each successful commit writes, syncs, renames and syncs the directory once.
 The mechanism does not merge arbitrary fields outside the checkpoint update,
 create a missing record, decode checkpoint values, reclaim orphan staging data
 or decide whether a saved source is compatible.
+
+## Cold inventory
+
+`PrivateWorkspaceFile.listLocations(filesDir, maximumEntries, maximumBytes,
+maximumUnits, records)` is a read-only scan of the existing
+`deal-embedding-<name>.record` namespace. The trusted caller must own that
+entire namespace in the supplied existing local `filesDir` for workspace files
+and keep it quiescent for the scan. The app directory may contain unrelated
+entries, but unrelated writers must not use this private record namespace.
+There is no new directory, secondary index, or filename migration. Mapping a
+live host's storage scopes to owned directories is not part of this mechanism.
+
+The scan returns `{name, id}` pairs. `name` is the component for reopening the
+file; `id` is the exact ID in the version-1 workspace envelope, not derived from
+the name. No title sorting, identity registration, or deduplication happens
+here. Like Android's discovery by saved key, finding an identity does not
+require validating compatibility or restoring a checkpoint: a readable
+version-1 envelope with a string ID is listed even if its target or nested
+compatibility record is missing or unsupported. This does not relax `read()`
+or make the workspace runnable.
+
+`maximumEntries` must be a positive integer no greater than 2,147,483,646 so
+`maximumEntries + 1` fits the native signed 32-bit listing limit. The SDK lists
+at most `maximumEntries + 1` matching top-level names, excluding lock and
+pending filenames. The extra match detects overflow before opening any record.
+Each record is read sequentially within the byte/text bounds; only its locator
+and ID are retained. The bound limits returned names and record reads, not how
+many directory entries the SDK has to traverse.
+
+A successful empty scan returns `[]`. A missing/unavailable directory, an
+invalid record filename, a listed record that cannot be read (including one
+that disappears), or an unreadable identity envelope rejects instead of
+returning a partial or empty result. An unknown outer envelope version is not
+interpreted. Failure leaves all records in place. There is no live bootstrap
+integration or recovery policy here.

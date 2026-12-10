@@ -258,7 +258,13 @@ export class SavedWorkspaceCodec {
     return encoded;
   }
 
-  decode(value: string): SavedWorkspace {
+  // Inventory needs identity, not source compatibility or restorable state.
+  // Earlier Android storage could list a workspace without a saved record.
+  decodeId(value: string): string {
+    return requiredText(this.decodeEnvelope(value)['id'], 'id');
+  }
+
+  private decodeEnvelope(value: string): Record<string, Object | null> {
     this.checkLength(value);
     let root: Record<string, Object | null> | null;
     try {
@@ -270,6 +276,11 @@ export class SavedWorkspaceCodec {
     if (root['version'] !== SAVED_WORKSPACE_VERSION) {
       throw new SavedWorkspaceFailure(INCOMPATIBLE, 'Saved workspace is incompatible: unknown saved-workspace version');
     }
+    return root;
+  }
+
+  decode(value: string): SavedWorkspace {
+    const root: Record<string, Object | null> = this.decodeEnvelope(value);
     const id: string = requiredText(root['id'], 'id');
     const title: string = optionalText(root['title'], 'Workspace', 'title');
     const origin: string = originValue(root['origin']);

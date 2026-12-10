@@ -39,6 +39,7 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
   const destination = path.join(directory, 'deal-embedding-example.record');
   const handles = new Map();
   const events = [];
+  const listing = {};
   t.after(() => {
     try {
       assert.equal(handles.size, 0, 'all open descriptors must close');
@@ -56,6 +57,19 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
   // behavior, including an exclusive kernel flock, still runs.
   const api = {
     OpenMode,
+    async listFile(dir, options) {
+      assert.equal(dir, directory);
+      assert.equal(options.recursion, false);
+      assert.deepEqual(options.filter, { displayName: ['deal-embedding-*.record'] });
+      assert.ok(Number.isSafeInteger(options.listNum) && options.listNum > 0);
+      listing.listNum = options.listNum;
+      events.push('list');
+      if (listing.error) throw listing.error;
+      const names = fs.readdirSync(dir).filter(name => name.startsWith('deal-embedding-') &&
+        name.endsWith('.record')).slice(0, options.listNum);
+      if (listing.afterList) listing.afterList();
+      return names;
+    },
     async lstat(file) {
       try {
         return fs.lstatSync(file);
@@ -139,11 +153,17 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
   const recordCodec = new recordModule.SavedRecordCodec(65536);
   const codec = new workspaceModule.SavedWorkspaceCodec(maximumUnits, recordCodec);
   return {
-    directory, destination, events, recordCodec, codec, modules: {
+    directory, destination, events, listing, recordCodec, codec, modules: {
       ...recordModule, ...workspaceModule, ...privateModule,
     },
-    make(bound = maximumBytes, units = maximumUnits) {
-      return new privateModule.PrivateWorkspaceFile(directory, 'example', bound, units, recordCodec);
+    make(bound = maximumBytes, units = maximumUnits, name = 'example') {
+      return new privateModule.PrivateWorkspaceFile(directory, name, bound, units, recordCodec);
+    },
+    list(count = 20, bound = maximumBytes, units = maximumUnits, dir = directory) {
+      return privateModule.PrivateWorkspaceFile.listLocations(dir, count, bound, units, recordCodec);
+    },
+    file(name) {
+      return path.join(directory, 'deal-embedding-' + name + '.record');
     },
   };
 }
@@ -415,4 +435,100 @@ test('writes reject negative, nonintegral and unsafe attempts and preserve the p
     error => error instanceof f.modules.SavedWorkspaceFailure);
   assert.deepEqual(fs.readFileSync(f.destination), previous);
   assert.equal((await store.read()).workspace.checkpoint, 'kept');
+});
+
+test('cold enumeration returns stored IDs and locators, including historical records', async t => {
+  const f = fixture(t);
+  assert.deepEqual(await f.list(), []);
+  await f.make().create(makeWorkspace(f, { id: 'workspace-new' }));
+  const old = JSON.parse(f.codec.encodeHistorical(makeWorkspace(f, { id: 'workspace-old', target: null })));
+  delete old.target;
+  delete old.record;
+  fs.writeFileSync(f.file('historical'), JSON.stringify(old));
+  const incompatible = JSON.parse(f.codec.encodeHistorical(makeWorkspace(f, { id: 'workspace-other', target: '' })));
+  incompatible.record.version = 99;
+  fs.writeFileSync(f.file('incompatible'), JSON.stringify(incompatible));
+  fs.mkdirSync(f.destination + '.pending-old');
+  fs.writeFileSync(path.join(f.destination + '.pending-old', 'record'), 'unfinished');
+  fs.writeFileSync(path.join(f.directory, 'unrelated.record'), 'unrelated');
+  fs.writeFileSync(f.file('lock-only') + '.lock', '');
+  const before = fs.readdirSync(f.directory);
+  const bytes = before.filter(name => fs.statSync(path.join(f.directory, name)).isFile())
+    .map(name => [name, fs.readFileSync(path.join(f.directory, name))]);
+  f.events.length = 0;
+  const locations = await f.list(3);
+  assert.deepEqual(locations.map(item => [item.name, item.id]).sort(), [
+    ['example', 'workspace-new'], ['historical', 'workspace-old'], ['incompatible', 'workspace-other'],
+  ]);
+  assert.deepEqual(fs.readdirSync(f.directory), before);
+  for (const [name, value] of bytes) assert.deepEqual(fs.readFileSync(path.join(f.directory, name)), value);
+  assert.equal(f.events.filter(event => event === 'read').length, 3);
+  assert.ok(!f.events.includes('write'));
+  await assert.rejects(f.make(8192, 65536, 'historical').read(), error => error instanceof f.modules.SavedWorkspaceFailure);
+  await assert.rejects(f.make(8192, 65536, 'incompatible').read(), error => error instanceof f.modules.SavedRecordFailure);
+});
+
+test('inventory does not silently collapse separate records with the same stored ID', async t => {
+  const f = fixture(t);
+  await f.make().create(makeWorkspace(f));
+  await f.make(8192, 65536, 'other').create(makeWorkspace(f));
+  const locations = await f.list(2);
+  assert.deepEqual(locations.map(item => [item.name, item.id]).sort(), [
+    ['example', 'workspace-1'], ['other', 'workspace-1'],
+  ]);
+});
+
+test('overflow and invalid bounds refuse enumeration without partial results', async t => {
+  const f = fixture(t);
+  for (const count of [0, -1, 1.5, Infinity, 2147483647, 2147483648, Number.MAX_SAFE_INTEGER]) {
+    await assert.rejects(f.list(count), storedFailure);
+  }
+  assert.deepEqual(f.events, [], 'invalid bounds must not reach the SDK listing');
+  assert.deepEqual(await f.list(2147483646), []);
+  assert.equal(f.listing.listNum, 2147483647, 'largest accepted bound leaves room for the extra match');
+  await assert.rejects(f.list(2, 0), storedFailure);
+  await assert.rejects(f.list(2, 8192, 0), error => error instanceof f.modules.SavedWorkspaceFailure);
+  await f.make().create(makeWorkspace(f));
+  await f.make(8192, 65536, 'other').create(makeWorkspace(f, { id: 'second' }));
+  f.events.length = 0;
+  await assert.rejects(f.list(1), storedFailure);
+  assert.deepEqual(f.events, ['list']);
+  assert.equal((await f.list(2)).length, 2);
+  await assert.rejects(f.list(2, 10), storedFailure);
+  await assert.rejects(f.list(2, 8192, 10), error => error instanceof f.modules.SavedWorkspaceFailure);
+  assert.equal((await f.list(2)).length, 2);
+});
+
+test('unreadable identity or directory rejects; existing bytes are preserved', async t => {
+  const f = fixture(t);
+  await f.make().create(makeWorkspace(f));
+  for (const value of [Buffer.alloc(0), Buffer.from('not JSON'), Buffer.from([0xff]),
+    Buffer.from('{"version":1}'), Buffer.from('{"version":99,"id":"old"}')]) {
+    fs.writeFileSync(f.file('unreadable'), value);
+    await assert.rejects(f.list(), error => error instanceof f.modules.SavedWorkspaceFailure);
+    assert.deepEqual(fs.readFileSync(f.file('unreadable')), value);
+  }
+  await assert.rejects(f.list(20, 8192, 65536, path.join(f.directory, 'missing')), storedFailure);
+  await assert.rejects(f.list(20, 8192, 65536, f.destination), storedFailure);
+  f.listing.error = Object.assign(new Error('listing unavailable'), { code: 13900002 });
+  await assert.rejects(f.list(), storedFailure);
+  delete f.listing.error;
+  fs.rmSync(f.file('unreadable'));
+  fs.mkdirSync(f.file('unreadable'));
+  await assert.rejects(f.list(), storedFailure);
+  assert.ok(fs.statSync(f.file('unreadable')).isDirectory());
+  fs.rmSync(f.file('unreadable'), { recursive: true });
+  const invalidName = f.file('old workspace');
+  fs.writeFileSync(invalidName, 'preserved');
+  await assert.rejects(f.list(), storedFailure);
+  assert.equal(fs.readFileSync(invalidName, 'utf8'), 'preserved');
+});
+
+test('a listed record disappearing before read is not an empty inventory', async t => {
+  const f = fixture(t);
+  await f.make().create(makeWorkspace(f));
+  f.listing.afterList = () => fs.rmSync(f.destination);
+  await assert.rejects(f.list(), storedFailure);
+  delete f.listing.afterList;
+  assert.deepEqual(await f.list(), []);
 });

@@ -2,6 +2,14 @@ import fs from '@ohos.file.fs';
 import { BusinessError } from '@ohos.base';
 
 const NO_SUCH_FILE: number = 13900002;
+const RECORD_PREFIX: string = 'deal-embedding-';
+const RECORD_SUFFIX: string = '.record';
+// Native listFile stores its limit and match count in signed 32-bit ints.
+const MAX_NATIVE_LIST_COUNT: number = 2147483647;
+
+function isRecordName(name: string): boolean {
+  return /^[A-Za-z0-9_-]{1,128}$/.test(name);
+}
 
 export class PrivateRecordFailure extends Error {
   readonly code: string = 'STORAGE_FAILED';
@@ -22,13 +30,47 @@ export class PrivateRecordFile {
   private readonly maximumBytes: number;
 
   constructor(filesDir: string, name: string, maximumBytes: number) {
-    if (filesDir.length === 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(name) ||
+    if (filesDir.length === 0 || !isRecordName(name) ||
       !Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) {
       throw new PrivateRecordFailure('Invalid private record location or byte bound');
     }
     this.directory = filesDir;
-    this.path = filesDir + '/deal-embedding-' + name + '.record';
+    this.path = filesDir + '/' + RECORD_PREFIX + name + RECORD_SUFFIX;
     this.maximumBytes = maximumBytes;
+  }
+
+  // Bound the SDK result before allocation on the ArkTS side. Ask for one
+  // extra match so hitting the bound never masquerades as a complete list.
+  static async listNames(filesDir: string, maximumEntries: number): Promise<string[]> {
+    if (filesDir.length === 0 || !Number.isInteger(maximumEntries) || maximumEntries <= 0 ||
+      maximumEntries > MAX_NATIVE_LIST_COUNT - 1) {
+      throw new PrivateRecordFailure('Invalid private record directory or entry bound');
+    }
+    let entries: string[];
+    try {
+      const parent: fs.Stat = await fs.lstat(filesDir);
+      if (!parent.isDirectory()) throw new PrivateRecordFailure('Private record directory unavailable');
+      entries = await fs.listFile(filesDir, {
+        recursion: false,
+        listNum: maximumEntries + 1,
+        filter: { displayName: [RECORD_PREFIX + '*' + RECORD_SUFFIX] },
+      });
+    } catch (_) {
+      throw new PrivateRecordFailure('Cannot enumerate private records');
+    }
+    if (entries.length > maximumEntries) {
+      throw new PrivateRecordFailure('Private record listing exceeds entry bound');
+    }
+    const names: string[] = [];
+    for (const entry of entries) {
+      if (!entry.startsWith(RECORD_PREFIX) || !entry.endsWith(RECORD_SUFFIX)) {
+        throw new PrivateRecordFailure('Unexpected private record listing entry');
+      }
+      const name: string = entry.slice(RECORD_PREFIX.length, entry.length - RECORD_SUFFIX.length);
+      if (!isRecordName(name)) throw new PrivateRecordFailure('Unreadable private record name');
+      names.push(name);
+    }
+    return names;
   }
 
   private async exists(): Promise<boolean> {
