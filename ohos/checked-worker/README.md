@@ -35,6 +35,19 @@ For `node --test tests/ohos/checked-worker/wire.test.cjs`, use the exact committ
 
 `tests/ohos/checked-worker/worker-entry.test.cjs` loads this exact entry source through the real `CheckedEmbeddingHost` pool, with only native/ArkWeb platform modules doubled. It submits the unchanged Android numeric fixture (`tests/android/TargetTransportChecks.kt`), asserts a genuine `checked-artifacts` reply (real modules, `compilerFacts`, digest), and proves a checked request never reaches `compileCandidateWire`, `storeCompiled` or the legacy `compiled` handler.
 
-A consumer worker imports `compileCheckedWorkerRequest` from the package, which is not a production export. The explicit candidate HAR harness appends two test-only exports to its own copy of `Index.ets` (`compileCheckedWorkerRequest` and `buildPackagedCheckedWorkerInputs`); the tracked production `Index.ets` and module metadata are unchanged. `CheckedConsumerApi.ets` is the candidate-only adapter that evaluates the packaged accessors through the maintained `buildCheckedWorkerInputs`.
+A consumer worker imports `compileCheckedWorkerRequest` from the test-only HAR. The candidate HAR harness exposes the checked worker, input helper, candidate staging and checking owner in its generated `Index.ets`. The tracked production `Index.ets` and module metadata are unchanged. `CheckedConsumerApi.ets` evaluates the packaged accessors through the maintained `buildCheckedWorkerInputs`.
 
-`tests/ohos/checked-worker/consumer` is an isolated Stage HAP skeleton. `tools/ohos/build-checked-consumer.py` copies an explicitly prepared candidate HAR, the maintained `compiler-worker.ets`, and the exact Android fixture into it, then builds an unsigned HAP through `arkui-hvigor`. It does not sign, install, launch, evaluate artifacts, admit an application or change production pins.
+`tests/ohos/checked-worker/consumer` is an isolated Stage fixture for checked compilation and execution. From the repository root, build an unsigned HAP with:
+
+```sh
+DEAL_NATIVE_TEST_MODE=local-candidate python3 -B tools/ohos/build-checked-consumer.py \
+  --har-evidence /absolute/path/to/har-artifact.json \
+  --output /absolute/new/evidence-directory \
+  --wrapper /absolute/path/to/arkui-hvigor
+```
+
+Keep the HAR and the native staging directory referenced by `har-artifact.json`: the builder verifies the hashes, takes the exact runtime bytes already linked in the HAR, and checks their inclusion and the fixture resources in the output HAP. The builder does not sign, install or launch the HAP.
+
+The fixture itself uses the actual Stage worker and unchanged Android numeric source pair, stages the artifacts, and executes the frozen checking scripts in disposable ArkWeb owners. On the physical OHOS phone, the first owner produced `3 → 1 → 1 → 9` and a second owner started at `3`. The owners had distinct Web IDs, and both recorded renderer exit, component disposal and zero remaining ports. Evidence: `/tmp/opencode/checked-phone-remount-JH9gJe/` (`gate.log`, build and signing receipts). The tested HAR (`fef825f992459978bccec115c78458ff37c0ddb710e066b275836caa9dabd21d`) came from `2969e89` plus the execution-owner changes matching `cabb15d`; it does not contain the saved-bootstrap changes in `b37a068`.
+
+This is private fixture execution: it invokes the checker steps directly, not public `load` or a live Session. It does not verify saved-state restoration, full renderer parity or Android-equivalent renderer memory limits.
