@@ -1,0 +1,23 @@
+{
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "mainElement": "BuildAbility",
+    "deviceTypes": ["default"],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "abilities": [
+      {
+        "name": "BuildAbility",
+        "srcEntry": "./ets/entryability/BuildAbility.ets",
+        "exported": true,
+        "skills": [
+          {"entities": ["entity.system.home"], "actions": ["action.system.home"]}
+        ],
+        "startWindowIcon": "$media:placeholder",
+        "startWindowBackground": "$color:build_background"
+      }
+    ]
+  }
+}

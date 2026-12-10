@@ -81,6 +81,15 @@ export default { system: appTasks, plugins: [] };""")
     profile = json.loads((library / 'build-profile.json5').read_text())
     profile['buildOption']['arkOptions'] = {'byteCodeHar': False}
     write_json(library / 'build-profile.json5', profile)
+    # Test-only candidate export surface. The production module keeps Index.ets
+    # unchanged; this harness copy exposes the opt-in checked compile entry so an
+    # isolated launchable consumer worker can import it from `embedding`. The
+    # checked wire sources are staged by prepare.py only in the explicit
+    # nonpublication candidate lane, so this cannot affect production.
+    index = library / 'Index.ets'
+    index.write_text(index.read_text()
+                     + "export { compileCheckedWorkerRequest } from './src/main/ets/CheckedCompileWorkerWire';\n"
+                     + "export { buildPackagedCheckedWorkerInputs } from './src/main/ets/CheckedConsumerApi';\n")
 
 
 def inspect_har(project, artifact, provenance, stage):

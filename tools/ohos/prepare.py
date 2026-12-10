@@ -48,7 +48,7 @@ def main():
         # the synchronized compiler. Production preparation removes a previously
         # staged candidate copy and never publishes them.
         for name in ('CheckedCompileWorkerWire.ets', 'CheckedWorkerInputs.ets',
-                     'CheckedEmbeddingHost.ets', 'PayloadConsumption.ets'):
+                     'CheckedEmbeddingHost.ets', 'CheckedConsumerApi.ets', 'PayloadConsumption.ets'):
             target = MODULE / 'ets' / name
             if provenance['mode'] == 'local-candidate':
                 shutil.copyfile(ROOT / 'ohos/checked-worker' / name, target)
