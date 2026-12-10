@@ -1,6 +1,7 @@
-// A normal pack-v2 tree supplied directly to NativeTree. No legacy transport,
-// Session, or production renderer admission path is exercised by this fixture.
-import { NativeTree, Tree } from 'embedding';
+// A normal pack-v2 tree supplied directly to NativeTree. The production transport
+// still uses older prop/event contracts; no live Session or production renderer
+// admission path is exercised by this fixture.
+import { NativeTree, Tree, rendererEventPayload } from 'embedding';
 
 function panel(value: number, status: string): Tree {
   return {
@@ -66,17 +67,19 @@ struct NativeControls {
   @State private tree: Tree = panel(1.25, 'Current offset: 1.25 °C');
   @State private version: number = 1;
 
-  private receive(slot: number, version: number, payload: string | number | boolean | null): void {
-    if (version !== this.version || typeof payload !== 'number' || (slot !== 11 && slot !== 12)) return;
-    this.tree = panel(payload, 'Current offset: ' + payload.toString() + ' °C');
+  private receive(slot: number, version: number, payload: string | null): void {
+    if (version !== this.version || typeof payload !== 'string' || (slot !== 11 && slot !== 12)) return;
+    const value: number = Number(payload);
+    if (!Number.isFinite(value)) return;
+    this.tree = panel(value, 'Current offset: ' + payload + ' °C');
     this.version += 1;
   }
 
   build() {
     Column() {
-      NativeTree({ tree: this.tree, version: this.version, painterMode: 'pack-v2',
+      NativeTree({ tree: this.tree, version: this.version,
         dispatch: (slot: number, version: number, payload: string | number | boolean | null): void => {
-          this.receive(slot, version, payload);
+          this.receive(slot, version, rendererEventPayload(payload));
         }
       })
     }.padding(16).width('100%')

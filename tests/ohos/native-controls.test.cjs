@@ -1,6 +1,6 @@
 'use strict';
 // Host-only checks for painter choices, callbacks and the direct consumer fixture.
-// The recorder observes ArkUI calls; it does not simulate ArkUI layout/state or legacy transport.
+// The recorder observes ArkUI calls; it does not simulate ArkUI layout/state or production transport.
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -37,8 +37,12 @@ vm.runInContext(read(path.join(raw, 'protocol.js')), context);
 const protocol = context.ArkProtocol;
 const native = vm.runInNewContext(painter);
 const { panel } = vm.runInNewContext(fixture);
+const adapterFile = path.join(embedding, 'ohos/embedding/src/main/ets/RendererEventPayload.ets');
+const adapter = { exports: {} };
+vm.compileFunction(transpileSource(read(adapterFile), adapterFile), ['module', 'exports'])(adapter, adapter.exports);
+const { rendererEventPayload } = adapter.exports;
 
-function recordPainter(tree, painterMode) {
+function recordPainter(tree) {
   const nodes = [];
   const events = [];
   const dispatch = (...args) => events.push(args);
@@ -52,7 +56,9 @@ function recordPainter(tree, painterMode) {
     return chain;
   }
   function paint(props) {
-    Object.assign(new NativeTree(), props).build();
+    const component = Object.assign(new NativeTree(), props);
+    component.aboutToAppear();
+    component.build();
     return { margin() {} };
   }
   const globals = {
@@ -70,14 +76,24 @@ function recordPainter(tree, painterMode) {
     TextInput: options => record('TextInput', options), InputType: { Normal: 'normal' },
   };
   const { NativeTree } = vm.runInNewContext(painter, globals);
-  if (tree === undefined) {
-    // Run the fixture's real root call so a missing mode opt-in fails the test.
-    const { NativeControls } = vm.runInNewContext(fixture, { ...globals, NativeTree: props => paint({ ...props, dispatch }) });
-    new NativeControls().build();
-  } else {
-    paint({ tree, version: 7, dispatch, ...(painterMode === undefined ? {} : { painterMode }) });
+  if (tree !== undefined) {
+    paint({ tree, version: 7, dispatch });
+    return { nodes, events };
   }
-  return { nodes, events };
+  const { NativeControls } = vm.runInNewContext(fixture, {
+    ...globals, rendererEventPayload,
+    NativeTree: props => paint({ ...props, dispatch: (...args) => {
+      dispatch(...args);
+      props.dispatch(...args);
+    } }),
+  });
+  const consumer = new NativeControls();
+  function rebuild() {
+    nodes.length = 0;
+    consumer.build();
+  }
+  rebuild();
+  return { nodes, events, rebuild };
 }
 
 function node(component, props = {}, children = []) {
@@ -112,76 +128,63 @@ test('authoritative NumberField display is decimal and round-trips without prese
   }
 });
 
-test('legacy is the default; text and column style are selected by mode, not prop presence', () => {
+test('Column and Text paint pack-v2 surface and display styles without an opt-in', () => {
   const tree = node('Column', { style: 'surface' }, [
-    node('Text', { value: 'Legacy value', text: 'Pack text', style: 'display' })
+    node('Text', { text: 'Current offset', style: 'display' })
   ]);
-  for (const mode of [undefined, 'legacy']) {
-    const { nodes } = recordPainter(tree, mode);
-    assert.equal(nodes[0].value.space, 8);
-    assert.deepEqual(nodes[0].attrs, { width: '100%', alignItems: 'center' });
-    assert.equal(nodes[1].value, 'Legacy value');
-    assert.deepEqual(nodes[1].attrs, { fontSize: 16 });
-  }
-  const { nodes } = recordPainter(tree, 'pack-v2');
+  const { nodes } = recordPainter(tree);
   assert.equal(nodes[0].value.space, 12);
   assert.equal(nodes[0].attrs.alignItems, 'start');
   assert.equal(nodes[0].attrs.padding, 16);
   assert.equal(nodes[0].attrs.backgroundColor, 'sys.color.background_secondary');
-  assert.equal(nodes[1].value, 'Pack text');
+  assert.equal(nodes[1].value, 'Current offset');
   assert.equal(nodes[1].attrs.fontSize, 28);
-  assert.equal(recordPainter(node('Text', { text: 'Pack only' })).nodes[0].value, '');
-  assert.equal(recordPainter(node('Text', { value: 'Legacy only' }), 'pack-v2').nodes[0].value, '');
+  assert.equal(recordPainter(node('Text', { text: 'Pack only' })).nodes[0].value, 'Pack only');
 });
 
-test('pack-v2 column default and declared spacing/alignment differ from legacy', () => {
+test('Column applies declared spacing and alignment and falls back to default', () => {
   for (const [style, gap, align] of [['', 12, 'start'], ['unknown', 12, 'start'],
     ['compact', 4, 'start'], ['spacious', 24, 'start'], ['center', 12, 'center'], ['end', 12, 'end']]) {
     const tree = node('Column', style === '' ? {} : { style });
-    const legacy = recordPainter(tree).nodes[0];
-    assert.equal(legacy.value.space, 8);
-    assert.equal(legacy.attrs.alignItems, 'center');
-    const pack = recordPainter(tree, 'pack-v2').nodes[0];
-    assert.equal(pack.value.space, gap, style);
-    assert.equal(pack.attrs.alignItems, align, style);
-    assert.equal(pack.attrs.padding, 0, style);
+    const column = recordPainter(tree).nodes[0];
+    assert.equal(column.value.space, gap, style);
+    assert.equal(column.attrs.alignItems, align, style);
+    assert.equal(column.attrs.padding, 0, style);
   }
 });
 
-test('ordinary buttons dispatch legacy null or pack-v2 numeric value and default zero', () => {
-  for (const mode of [undefined, 'legacy', 'pack-v2']) {
-    for (const value of [-3.75, undefined]) {
-      const props = { text: 'Apply', onClick: 12, ...(value === undefined ? {} : { value }) };
-      const { nodes, events } = recordPainter(node('Button', props), mode);
-      assert.equal(nodes[0].type, 'Button');
-      assert.equal(nodes[0].attrs.enabled, true);
-      nodes[0].attrs.onClick();
-      assert.deepEqual(events, [[12, 7, mode === 'pack-v2' ? value ?? 0 : null]]);
-    }
+test('Button dispatches numeric value and defaults to zero', () => {
+  for (const value of [-3.75, undefined]) {
+    const props = { text: 'Apply', onClick: 12, ...(value === undefined ? {} : { value }) };
+    const { nodes: [button], events } = recordPainter(node('Button', props));
+    assert.equal(button.type, 'Button');
+    assert.equal(button.attrs.enabled, true);
+    assert.equal(button.attrs.accessibilityText, 'Apply');
+    button.attrs.onClick();
+    assert.deepEqual(events, [[12, 7, value ?? 0]]);
   }
 });
 
-test('ordinary disabled and actionless buttons produce no action', () => {
-  for (const mode of ['legacy', 'pack-v2']) {
-    const disabled = recordPainter(node('Button', { text: 'Apply', enabled: false, onClick: 12 }), mode);
-    assert.equal(disabled.nodes[0].attrs.enabled, false);
-    // ArkUI suppresses disabled legacy clicks. Pack-v2 additionally guards its callback.
-    if (mode === 'pack-v2') disabled.nodes[0].attrs.onClick();
-    assert.deepEqual(disabled.events, []);
-    const actionless = recordPainter(node('Button', { text: 'Apply' }), mode);
-    actionless.nodes[0].attrs.onClick();
-    assert.deepEqual(actionless.events, []);
-  }
+test('disabled and actionless Buttons produce no action', () => {
+  const disabled = recordPainter(node('Button', { text: 'Apply', enabled: false, onClick: 12 }));
+  assert.equal(disabled.nodes[0].attrs.enabled, false);
+  disabled.nodes[0].attrs.onClick();
+  assert.deepEqual(disabled.events, []);
+  const actionless = recordPainter(node('Button', { text: 'Apply' }));
+  actionless.nodes[0].attrs.onClick();
+  assert.deepEqual(actionless.events, []);
 });
 
-test('only legacy Button hides auto-run; pack-v2 preserves the legitimate label and dispatches', () => {
+test('Button renders and dispatches regardless of its accessibility label', () => {
   const tree = node('Button', { text: 'Apply', accessibilityLabel: 'auto-run', value: 4, onClick: 12 });
-  assert.equal(recordPainter(tree).nodes[0].type, 'Blank');
-  const { nodes, events } = recordPainter(tree, 'pack-v2');
-  assert.equal(nodes[0].type, 'Button');
-  assert.equal(nodes[0].attrs.accessibilityText, 'auto-run');
-  nodes[0].attrs.onClick();
+  const { nodes: [button], events } = recordPainter(tree);
+  assert.equal(button.type, 'Button');
+  assert.equal(button.attrs.accessibilityText, 'auto-run');
+  button.attrs.onClick();
   assert.deepEqual(events, [[12, 7, 4]]);
+});
+
+test('non-migrated action controls retain their existing behavior', () => {
   for (const component of ['PrimaryAction', 'SecondaryAction']) {
     assert.equal(recordPainter(node(component, { accessibilityLabel: 'auto-run' })).nodes[0].type, 'Blank');
     const action = recordPainter(node(component, { text: 'Apply', onClick: 13 }));
@@ -190,26 +193,50 @@ test('only legacy Button hides auto-run; pack-v2 preserves the legitimate label 
   }
 });
 
-test('painter mode reaches children of every recursive container', () => {
+test('nested Buttons use the same callback contract in every recursive container', () => {
   for (const component of ['Column', 'Row', 'Card', 'Section', 'KeyedList', 'Comparison']) {
     const tree = node(component, {}, [node('Button', { text: 'Apply', value: 8, onClick: 12 })]);
-    for (const mode of [undefined, 'pack-v2']) {
-      const { nodes, events } = recordPainter(tree, mode);
-      const button = nodes.find(entry => entry.type === 'Button');
-      assert.ok(button, component);
-      button.attrs.onClick();
-      assert.deepEqual(events, [[12, 7, mode === 'pack-v2' ? 8 : null]], component);
-    }
+    const { nodes, events } = recordPainter(tree);
+    const button = nodes.find(entry => entry.type === 'Button');
+    assert.ok(button, component);
+    button.attrs.onClick();
+    assert.deepEqual(events, [[12, 7, 8]], component);
   }
 });
 
-test('NumberField is new-mode only and fixture explicitly selects that mode', () => {
-  assert.equal(recordPainter(node('NumberField')).nodes[0].value, 'ui.NumberField');
+test('direct consumer fixture renders all controls and dispatches ordinary field and button callbacks', () => {
   const { nodes, events } = recordPainter();
   assert.ok(nodes.some(entry => entry.type === 'Text' && entry.value === 'Temperature adjustment'));
-  assert.ok(nodes.some(entry => entry.type === 'TextInput'));
+  const input = nodes.find(entry => entry.type === 'TextInput');
+  assert.ok(input);
+  assert.equal(input.value.text, '1.25');
+  assert.equal(input.attrs.accessibilityText, 'Offset (°C)');
+  input.attrs.onChange('1.25'); // Native echo of the authoritative value.
+  input.attrs.onChange('-');
+  input.attrs.onChange('-10.01');
+  assert.deepEqual(events, []);
+  input.attrs.onChange('-.375');
   nodes.find(entry => entry.type === 'Button').attrs.onClick();
-  assert.deepEqual(events, [[12, 1, -3.75]]);
+  assert.deepEqual(events, [[11, 1, -0.375], [12, 1, -3.75]]);
+});
+
+test('fixture converts native events at its receiver boundary and reflects the accepted value', () => {
+  const { nodes, events, rebuild } = recordPainter();
+  const input = nodes.find(entry => entry.type === 'TextInput');
+  const button = nodes.find(entry => entry.type === 'Button');
+  input.attrs.onChange('-.375');
+  rebuild();
+  assert.equal(nodes.find(entry => entry.type === 'TextInput').value.text, '-0.375');
+  assert.ok(nodes.some(entry => entry.type === 'Text' && entry.value === 'Current offset: -0.375 °C'));
+  // A callback from the previous snapshot cannot replace the accepted value.
+  button.attrs.onClick();
+  rebuild();
+  assert.equal(nodes.find(entry => entry.type === 'TextInput').value.text, '-0.375');
+  nodes.find(entry => entry.type === 'Button').attrs.onClick();
+  rebuild();
+  assert.equal(nodes.find(entry => entry.type === 'TextInput').value.text, '-3.75');
+  assert.ok(nodes.some(entry => entry.type === 'Text' && entry.value === 'Current offset: -3.75 °C'));
+  assert.deepEqual(events, [[11, 1, -0.375], [12, 1, -3.75], [12, 2, -3.75]]);
 });
 
 test('ordinary consumer fixture is accepted by the shared pack-v2 renderer-input mechanism', () => {

@@ -56,6 +56,7 @@ function load(relative) {
 }
 const { compileCheckedWorkerRequest } = load('checked-worker/CheckedCompileWorkerWire.ets');
 const { compileCandidateWire } = load('embedding/src/main/ets/CompileWorkerWire.ets');
+const { rendererEventPayload } = load('embedding/src/main/ets/RendererEventPayload.ets');
 const [app, view] = read(path.join(root, 'tests/android/TargetTransportChecks.kt')).split('"""')
   .filter((_, i) => i === 1 || i === 3).map(text => text.trim() + '\n');
 const dealui = view.replace('"./experience"', '"./app"');
@@ -256,6 +257,18 @@ function numericControl(snapshot) {
     slot: props.find(prop => prop.name === 'onChange').actionSlot, version: snapshot.version };
 }
 
+test('native renderer event payload uses the shared dispatch spelling', () => {
+  for (const [value, spelling] of [[null, null], ['', ''], ['hello', 'hello'],
+    ['{"phase":"up","id":1,"x":2,"y":3}', '{"phase":"up","id":1,"x":2,"y":3}'],
+    [true, 'true'], [false, 'false'], [0, '0'], [-0, '0'], [7, '7'], [-2.5, '-2.5'],
+    [1e-7, '1e-7'], [1e21, '1e+21']]) {
+    assert.equal(rendererEventPayload(value), spelling);
+  }
+  for (const value of [NaN, Infinity, -Infinity]) {
+    assert.throws(() => rendererEventPayload(value), RangeError);
+  }
+});
+
 test('checked numeric fixture runs and restores using the existing shared UI runtime', () => {
   const { mount } = numericSessionFixture();
   const control = session => numericControl(JSON.parse(session.snapshot()));
@@ -272,8 +285,8 @@ test('checked numeric fixture runs and restores using the existing shared UI run
   const restored = mount(checkpoint);
   const reopened = control(restored);
   assert.equal(reopened.value, 7);
-  restored.dispatch(reopened.slot, '9');
-  assert.equal(control(restored).value, 9);
+  restored.dispatch(reopened.slot, rendererEventPayload(9.25));
+  assert.equal(control(restored).value, 9.25);
   restored.dispose();
 });
 
@@ -354,7 +367,7 @@ test('host-only: compiled controller opens, updates and reopens the checked nume
   assert.deepEqual(h.take(), []);
   const initial = await current(first);
   assert.equal(initial.value, 3);
-  const dispatch = h.call('dispatch', [first, initial.slot, '7']);
+  const dispatch = h.call('dispatch', [first, initial.slot, rendererEventPayload(7)]);
   const input = take('dispatch', [{ id: first }, initial.slot, '7']);
   session.dispatch(input.args[1], input.args[2]);
   h.deliver(input, null);

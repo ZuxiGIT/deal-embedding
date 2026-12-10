@@ -41,12 +41,14 @@ function currencySymbol(currency: string): string {
   return currency + ' ';
 }
 
+// Column, Text, Button and NumberField now paint only the pack-v2 contract.
+// Other components remain pending migration. The production transport still admits
+// older prop/event contracts (e.g. Text.value and null Button payloads); it must
+// migrate before these controls can be exercised through the live Session path.
 @Component
 export struct NativeTree {
   @Prop @Watch('syncNumberDraft') tree: Tree;
   @Prop version: number = 0;
-  // The caller chooses the paint contract for the whole tree; props are not a version signal.
-  @Prop @Watch('syncNumberDraft') painterMode: 'legacy' | 'pack-v2' = 'legacy';
   @State private numberDraft: string = '';
   private numberOrigin: string = '';
   private numberIdentity: string = '';
@@ -59,8 +61,7 @@ export struct NativeTree {
 
   private label(name: string): string {
     const value = prop(this.tree, name);
-    if (this.painterMode === 'pack-v2') return value?.kind === 'string' ? value.stringValue : '';
-    return value ? value.stringValue : '';
+    return value?.kind === 'string' ? value.stringValue : '';
   }
 
   private numberProp(name: string, fallback: number): number {
@@ -165,7 +166,7 @@ export struct NativeTree {
   }
 
   private syncNumberDraft(): void {
-    if (this.painterMode !== 'pack-v2' || this.tree.component !== 'ui.NumberField') {
+    if (this.tree.component !== 'ui.NumberField') {
       this.numberIdentity = '';
       this.numberOrigin = '';
       this.numberDraft = '';
@@ -243,17 +244,16 @@ export struct NativeTree {
 
   private fire(name: string, payload: string | number | boolean | null = null): void {
     const action = prop(this.tree, name);
-    if (action && (this.painterMode !== 'pack-v2' || action.kind === 'action')) {
+    if (action?.kind === 'action') {
       this.dispatch(action.actionSlot, this.version, payload);
     }
   }
 
   build() {
-    if (this.tree.component === 'ui.Column' && this.painterMode === 'pack-v2') {
+    if (this.tree.component === 'ui.Column') {
       Column({ space: this.columnGap() }) {
         ForEach(this.tree.children, (child: Tree) => {
-          NativeTree({ tree: this.currentChild(child), version: this.version, painterMode: this.painterMode,
-            dispatch: this.dispatch })
+          NativeTree({ tree: this.currentChild(child), version: this.version, dispatch: this.dispatch })
         }, (child: Tree): string => identity(child))
       }
       .width('100%')
@@ -261,17 +261,10 @@ export struct NativeTree {
       .padding(this.columnInset())
       .borderRadius(20)
       .backgroundColor(this.columnSurface())
-    } else if (this.tree.component === 'ui.Column') {
-      Column({ space: 8 }) {
-        ForEach(this.tree.children, (child: Tree) => {
-          NativeTree({ tree: child, version: this.version, painterMode: this.painterMode, dispatch: this.dispatch })
-        }, (child: Tree): string => identity(child))
-      }.width('100%').alignItems(HorizontalAlign.Center)
     } else if (this.tree.component === 'ui.Row') {
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center, alignItems: ItemAlign.Center }) {
         ForEach(this.tree.children, (child: Tree) => {
-          NativeTree({ tree: this.painterMode === 'pack-v2' ? this.currentChild(child) : child, version: this.version,
-            painterMode: this.painterMode, dispatch: this.dispatch }).margin({ right: 8, bottom: 4 })
+          NativeTree({ tree: this.currentChild(child), version: this.version, dispatch: this.dispatch }).margin({ right: 8, bottom: 4 })
         }, (child: Tree) => identity(child))
       }.width('100%')
     } else if (this.tree.component === 'ui.Card' || this.tree.component === 'ui.Section' ||
@@ -280,21 +273,20 @@ export struct NativeTree {
         if (this.label('title') !== '') Text(this.label('title')).fontSize(18).fontWeight(FontWeight.Medium)
         if (this.label('summary') !== '') Text(this.label('summary')).fontSize(14).fontColor('#666666')
         ForEach(this.tree.children, (child: Tree) => {
-          NativeTree({ tree: this.painterMode === 'pack-v2' ? this.currentChild(child) : child, version: this.version,
-            painterMode: this.painterMode, dispatch: this.dispatch })
+          NativeTree({ tree: this.currentChild(child), version: this.version, dispatch: this.dispatch })
         }, (child: Tree) => identity(child))
       }.width('100%').alignItems(HorizontalAlign.Center)
     } else if (this.tree.component === 'ui.IntText' || this.tree.component === 'ui.Time') {
       Text(this.value()).fontSize(24)
-    } else if (this.tree.component === 'ui.Text' && this.painterMode === 'pack-v2') {
+    } else if (this.tree.component === 'ui.Text') {
       Text(this.label('text'))
         .fontSize(this.textSize())
         .fontWeight(this.textWeight())
         .fontColor(this.textTone())
-    } else if (this.tree.component === 'ui.Text' || this.tree.component === 'ui.Hero' ||
-               this.tree.component === 'ui.Heading' || this.tree.component === 'ui.Caption') {
+    } else if (this.tree.component === 'ui.Hero' || this.tree.component === 'ui.Heading' ||
+               this.tree.component === 'ui.Caption') {
       Text(this.label('value')).fontSize(16)
-    } else if (this.tree.component === 'ui.Button' && this.painterMode === 'pack-v2') {
+    } else if (this.tree.component === 'ui.Button') {
       Button(this.label('text'))
         .constraintSize({ minWidth: 48, minHeight: 48 })
         .padding({ left: 16, right: 16, top: 12, bottom: 12 })
@@ -306,8 +298,7 @@ export struct NativeTree {
         .onClick((): void => {
           if (this.buttonEnabled()) this.fire('onClick', this.numberProp('value', 0));
         })
-    } else if (this.tree.component === 'ui.Button' || this.tree.component === 'ui.PrimaryAction' ||
-               this.tree.component === 'ui.SecondaryAction') {
+    } else if (this.tree.component === 'ui.PrimaryAction' || this.tree.component === 'ui.SecondaryAction') {
       if (this.label('accessibilityLabel') === 'auto-run') {
         Blank()
       } else {
@@ -344,7 +335,7 @@ export struct NativeTree {
           .onChange(() => this.fire('onChange', this.label('value')))
         if (this.label('text') !== '') Text(this.label('text')).fontSize(14)
       }.width('100%')
-    } else if (this.tree.component === 'ui.NumberField' && this.painterMode === 'pack-v2') {
+    } else if (this.tree.component === 'ui.NumberField') {
       Column({ space: 4 }) {
         Text(this.label('label')).fontSize(14).fontColor(this.tone(this.label('style')))
         Row({ space: 8 }) {
@@ -428,8 +419,7 @@ export struct NativeTree {
       Column({ space: 4 }) {
         if (this.label('status') !== '') Text(this.label('status')).fontSize(14).fontWeight(FontWeight.Medium)
         ForEach(this.tree.children, (child: Tree) => {
-          NativeTree({ tree: this.painterMode === 'pack-v2' ? this.currentChild(child) : child, version: this.version,
-            painterMode: this.painterMode, dispatch: this.dispatch })
+          NativeTree({ tree: this.currentChild(child), version: this.version, dispatch: this.dispatch })
         }, (child: Tree) => identity(child))
       }.width('100%')
     } else {
