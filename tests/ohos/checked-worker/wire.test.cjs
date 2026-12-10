@@ -49,6 +49,12 @@ function load(relative) {
   vm.compileFunction(transpileSource(read(file), file), ['require', 'module', 'exports'])(specifier => {
     if (specifier === './CompileWorkerWire') return load('embedding/src/main/ets/CompileWorkerWire.ets');
     if (specifier === './PayloadConsumption') return load('checked-worker/PayloadConsumption.ets');
+    if (specifier === './Protocol') {
+      const protocol = path.join(root, 'tools/ohos/bridge/Protocol.ts');
+      const loaded = { exports: {} };
+      vm.compileFunction(transpileSource(read(protocol), protocol), ['module', 'exports'])(loaded, loaded.exports);
+      return loaded.exports;
+    }
     const prefix = './deal-compiler/';
     assert.ok(specifier.startsWith(prefix), specifier);
     return require(path.join(deal, 'arkts/src', specifier.slice(prefix.length) + '.ets'));
@@ -256,6 +262,70 @@ test('correlated checked artifacts execute genuine numeric checker exports, neve
   assert.equal(tree.component, 'ui.Column');
   assert.equal(tree.children[0].component, 'ui.NumberField');
   assert.equal(entry.payloadType_0.$f(), 'number');
+});
+
+// This stage must not evaluate any generated module. The independent JVM
+// oracle supplies compiler facts; the existing pack projection producer
+// supplies the renderer inputs, exactly as for a native host.
+test('supplied checked compilation stages a private manifest and exact sandbox bundle', t => {
+  const { stageSuppliedCandidate } = load('checked-worker/CheckedCandidateStage.ets');
+  const input = frozenInputs();
+  input.externals['embedding/graphics'] = graphics;
+  input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.importTargets['contracts/graphics.d.deal'] = {};
+  const reply = run(input);
+  const { compilerFacts } = jvmFacts(t, input, dealui);
+  assert.equal(reply.stage, 'checked-artifacts');
+  const renderer = require('../../tools/fixtures/renderer-contract.js');
+  const projections = new Map([
+    ['prop-constraints.json', JSON.stringify(renderer('screen').constraints)],
+    ['card-profile.json', JSON.stringify(renderer('screen').card)],
+    ['prop-declarations.json', JSON.stringify(renderer('screen').declarations)]
+  ]);
+  const assets = JSON.stringify({ runtime, pack, framework, std: {}, hostDecls: {} });
+  for (const target of ['screen', 'chat', 'card']) {
+    const staged = stageSuppliedCandidate('private-' + target, target, app, dealui, assets,
+      projections, JSON.stringify(reply));
+    const expected = { ...compilerFacts, providers: [], propConstraints: renderer(target).constraints,
+      cardProfile: renderer(target).card, fresh: false, target };
+    assert.deepEqual(JSON.parse(staged.checkerReplyJson), { accepted: true,
+      candidateId: 'private-' + target, diagnostics: '', manifest: expected });
+    const candidate = staged.candidate;
+    assert.equal(candidate.candidateId, 'private-' + target);
+    assert.equal(candidate.deal, app);
+    assert.equal(candidate.dealui, dealui);
+    assert.equal(candidate.target, target);
+    assert.deepEqual(JSON.parse(candidate.manifestJson), expected);
+    assert.deepEqual(JSON.parse(candidate.diagnostics), reply.diagnostics);
+    const modules = JSON.parse(candidate.bundleJson);
+    assert.deepEqual(modules, { 'deal/runtime.js': runtime, 'checkpoint-schema.js': reply.checkpointSchemaJs,
+      ...Object.fromEntries(reply.artifacts.map(m => [m.sourcePath, m.js])) });
+    assert.equal(candidate.appModule, 'experience.js');
+    assert.equal(candidate.entryModule, 'experience_entry.js');
+    // Only the existing packaged renderer issue is evaluated in this test,
+    // not a staged app or Session. Its contract is the same as Android's.
+    const context = vm.createContext({});
+    vm.runInContext(candidate.rendererScript, context);
+    assert.deepEqual(plain(context.rendererContract), renderer(target));
+  }
+  assert.throws(() => stageSuppliedCandidate('private', '', app, dealui, assets,
+    projections, JSON.stringify(reply)), /ADMISSION_TARGET/);
+  // Source failures retain all producer occurrences, while an unavailable
+  // strict UI v3 report stays an operational refusal (not repair evidence).
+  const bad = app + Array.from({ length: 36 }, (_, i) =>
+    `\nfunction f${i}(): number { return missing${i}; }`).join('');
+  const rejected = run(frozenInputs(bad));
+  const refusal = stageSuppliedCandidate('private-rejected', 'screen', bad, dealui, assets,
+    projections, JSON.stringify(rejected));
+  assert.equal(refusal.candidate, null);
+  const checkerReply = JSON.parse(refusal.checkerReplyJson);
+  assert.equal(checkerReply.accepted, false);
+  assert.equal(checkerReply.candidateId, '');
+  assert.deepEqual(JSON.parse(checkerReply.diagnostics), rejected.diagnostics);
+  const invalidView = dealui.replace('state.value', 'state.missing');
+  const refused = run(frozenInputs(), invalidView);
+  assert.throws(() => stageSuppliedCandidate('private-refused', 'screen', app, invalidView, assets,
+    projections, JSON.stringify(refused)), /ui-diagnostic-v3-unavailable/);
 });
 
 function numericSessionFixture() {
