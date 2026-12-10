@@ -37,6 +37,8 @@ def source_manifest(paths):
                  *('android/assets/embedding/bindings/' + name + '.js'
                    for name in ('sandbox', 'protocol-host', 'public-protocol', 'generation-session',
                                 'renderer-admission', 'text-pattern'))) if name == 'embedding' else ()
+        if name == 'embedding' and os.environ.get('DEAL_NATIVE_TEST_MODE') == 'local-candidate':
+            scope += ('android/assets/embedding/bindings/checking-policy.js',)
         files = set(git(checkout, 'ls-files', '-z', '--', *scope).decode().split('\0') +
                     git(checkout, 'ls-files', '--others', '--exclude-standard', '-z', '--', *scope).decode().split('\0')) - {''}
         if name != 'embedding' and git(checkout, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'):

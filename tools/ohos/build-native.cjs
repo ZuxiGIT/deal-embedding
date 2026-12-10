@@ -8,6 +8,11 @@ const { sha256 } = require('./native-packaging.cjs');
 const { prepareProject, compileBundle } = require('./native-packaging.cjs');
 const { stage: stageCheckedInputs } = require('./checked-inputs.cjs');
 
+const CHECKING_BINDINGS = {
+  'checking-policy': 'android/assets/embedding/bindings/checking-policy.js',
+  'checking-session': 'ohos/bindings/checking-session.js',
+};
+
 function checkDependencies() {
   return JSON.parse(execFileSync('python3', [path.join(__dirname, 'dependencies.py'), '--inspect'],
     { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
@@ -48,6 +53,20 @@ function build() {
     const inventory = { format: 'embedding-ohos-native-inventory-v1', languageVersion: '1.6',
       consumer: 'native-factories-v1', testOnly: provenance.mode === 'local-candidate',
       bindings, compileInputs, checkedInputs, bundles };
+    if (inventory.testOnly) {
+      bundle = 'checking bindings';
+      inventory.checkingBindings = {};
+      for (const [name, relative] of Object.entries(CHECKING_BINDINGS)) {
+        const source = path.join(embedding, relative);
+        const bytes = fs.readFileSync(source), digest = sha256(bytes);
+        if (provenance.inputs.embedding.files[relative] !== digest) {
+          throw Error('Checking binding differs from admitted source: ' + relative);
+        }
+        const target = 'bindings/' + name + '.js';
+        write(path.join(stage, target), bytes);
+        inventory.checkingBindings[name] = { path: target, source, sha256: digest };
+      }
+    }
     const after = checkDependencies();
     if (JSON.stringify(after) !== JSON.stringify(provenance)) throw Error('Dependency inputs changed during staging');
     const inputs = JSON.parse(fs.readFileSync(path.join(stage, 'inputs.json'), 'utf8'));

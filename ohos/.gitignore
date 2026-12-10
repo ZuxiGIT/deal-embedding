@@ -12,6 +12,7 @@ oh-package-lock.json5
 /embedding/src/main/ets/CheckedWorkerInputs.ets
 /embedding/src/main/ets/CheckedEmbeddingHost.ets
 /embedding/src/main/ets/CheckedConsumerApi.ets
+/embedding/src/main/ets/CheckedCandidateStage.ets
 /embedding/src/main/ets/PayloadConsumption.ets
 /embedding/src/main/ets/deal-compiler/
 /embedding/src/main/resources/rawfile/generated/

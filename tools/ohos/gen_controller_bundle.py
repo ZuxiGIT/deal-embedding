@@ -18,6 +18,10 @@ import dependencies
 
 BUNDLES = ('controller', 'application', 'generation', 'logging', 'protocol')
 BINDINGS = ('sandbox', 'protocol-host', 'public-protocol', 'generation-session')
+CHECKING_BINDINGS = {
+    'checking-policy': 'android/assets/embedding/bindings/checking-policy.js',
+    'checking-session': 'ohos/bindings/checking-session.js',
+}
 # The frozen Android ExperienceCompiler.kt fixed external closure. This is
 # deliberately capability-free: dynamic provider declarations are not part of
 # this staging slice. File names are the exact project files Android writes.
@@ -183,6 +187,43 @@ def direct_source(stage, item, expected_path, sources, dependency, relative, pre
     return checked_source(stage, prefix + expected_path, item)
 
 
+def checking_bindings(stage, inventory, sources):
+    if not inventory['testOnly']:
+        if 'checkingBindings' in inventory:
+            raise ValueError('Checking bindings are candidate-only')
+        return
+    bindings = inventory.get('checkingBindings')
+    if not isinstance(bindings, dict) or set(bindings) != set(CHECKING_BINDINGS):
+        raise ValueError('Incomplete/unexpected checking binding inventory')
+    for name, relative in CHECKING_BINDINGS.items():
+        item = bindings[name]
+        if not isinstance(item, dict) or set(item) != {'path', 'source', 'sha256'}:
+            raise ValueError(f'Invalid checking binding: {name}')
+        item['sourceText'] = direct_source(stage, item, f'bindings/{name}.js', sources,
+                                           'embedding', relative)
+    generation = inventory['bundles']['generation']
+    if not any(item['modulePath'] == 'isolated-check' and item['path'] == 'isolated-check.js'
+               for item in generation['modules']):
+        raise ValueError('Missing isolated checking policy from generation inventory')
+    if not {'embedding/checker', 'embedding/fragment-syntax'} <= generation['hosts'].keys():
+        raise ValueError('Missing checking host ABI from generation inventory')
+
+
+def checking_shared(inventory):
+    # The installer only supplies request-local portable globals. The exact JS
+    # bodies are direct inputs, not templates or separate maintained copies.
+    return ('globalThis.installSharedChecking = function installShared(scope) {\n'
+            '"use strict";\n'
+            'const globalThis = scope;\n'
+            'let protocolDeclarations = scope.protocolDeclarations;\n'
+            'const generationDeclarations = scope.generationDeclarations;\n'
+            'const dealCapabilities = scope.dealCapabilities;\n'
+            'const dealLoad = scope.dealLoad;\n'
+            'const protocolPlain = value => scope.protocolPlain(value);\n'
+            + inventory['bindings']['protocol-host']['sourceText'] + '\n'
+            + inventory['checkingBindings']['checking-policy']['sourceText'] + '\n};\n')
+
+
 def unique_record(pairs):
     record = dict(pairs)
     if len(record) != len(pairs):
@@ -292,6 +333,7 @@ def validate(stage):
         item['sourceText'] = direct_source(stage, item, 'compile-inputs/' + key,
                                           sources, dependency, relative)
     checked_inputs(stage, inventory, sources)
+    checking_bindings(stage, inventory, sources)
     # Evaluate only expressions re-extracted byte-for-byte from trusted compiler
     # output, validated against the same staged runtime. No application module
     # execution or native JSON parser is involved.
@@ -360,6 +402,12 @@ def header(inventory):
     for name in BINDINGS:
         lines.append('static const char* const ' + name.replace('-', '_') + ' =\n'
                      + c_string(inventory['bindings'][name]['sourceText']) + ';')
+    if inventory['testOnly']:
+        lines.append('#define EMBEDDING_NATIVE_HAS_CHECKING 1')
+        lines.append('static const char* const checking_session =\n'
+                     + c_string(inventory['checkingBindings']['checking-session']['sourceText']) + ';')
+        lines.append('static const char* const checking_shared =\n'
+                     + c_string(checking_shared(inventory)) + ';')
     compile_assets = {'runtime': inventory['bundles']['application']['files'][-1]['source'],
                       'std': {}, 'framework': {}, 'pack': inventory['compileInputs']['pack']['sourceText']}
     for key, item in inventory['compileInputs'].items():
