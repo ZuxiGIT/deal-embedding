@@ -93,6 +93,34 @@ test('staged checked inputs preserve the frozen Android fixed declaration identi
   }
 });
 
+test('native checked-input bundle preserves the exact admitted identity and declaration bytes', () => {
+  const checked = JSON.parse(constant('checked_inputs'));
+  assert.deepEqual(Object.keys(checked).sort(), ['application', 'externals', 'format']);
+  assert.equal(checked.format, inventory.checkedInputs.format);
+  assert.deepEqual(checked.application, inventory.checkedInputs.application);
+  assert.deepEqual(Object.keys(checked.externals), Object.keys(inventory.checkedInputs.externals).sort());
+  for (const [specifier, item] of Object.entries(checked.externals)) {
+    const record = inventory.checkedInputs.externals[specifier];
+    assert.deepEqual(Object.keys(item).sort(), ['file', 'path', 'sha256', 'sourceText']);
+    assert.equal(item.file, record.file);
+    assert.equal(item.path, record.path);
+    assert.equal(item.sha256, record.sha256);
+    const staged = fs.readFileSync(path.join(stage, record.path));
+    assert.deepEqual(Buffer.from(item.sourceText, 'utf8'), staged, specifier);
+    assert.equal(sha256(Buffer.from(item.sourceText, 'utf8')), record.sha256, specifier);
+  }
+  // The legacy consumer input shape remains unchanged and contains no checked
+  // input, application source or provider declarations.
+  assert.deepEqual(Object.keys(JSON.parse(constant('compile_assets'))).sort(),
+    ['framework', 'pack', 'runtime', 'std']);
+  // The host reads the bundle only through the narrow internal accessor.
+  assert.match(native, /napi_create_string_utf8\(env, embedding_native::checked_inputs,/);
+  assert.match(native, /\{"getCheckedInputs", nullptr, GetCheckedInputs,/);
+  assert.match(fs.readFileSync(path.join(__dirname,
+    '../../ohos/embedding/src/main/cpp/types/libjsvmhost/index.d.ts'), 'utf8'),
+  /getCheckedInputs\(\): string;/);
+});
+
 test('production native inventory bootstrap invokes actual current create with waits=8 and typed roundtrip', () => {
   let input;
   const h = harness(context => {
@@ -398,6 +426,103 @@ function loadEts(file) {
 }
 const { GenerationHandler, GenerationTransportFailure } = loadEts(handlerPath);
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+// Load the opt-in checked worker from the repository and the exact compiler
+// snapshot selected for that lane. This is test-only wiring; production
+// EmbeddingHost does not call the accessor or the checked worker yet.
+function loadCheckedWorker(compiler, transpile) {
+  const moduleRoot = path.join(__dirname, '../../ohos');
+  const modules = new Map();
+  function load(relative) {
+    const file = path.join(moduleRoot, relative);
+    if (modules.has(file)) return modules.get(file).exports;
+    const module = { exports: {} };
+    modules.set(file, module);
+    vm.compileFunction(transpile(fs.readFileSync(file, 'utf8'), file),
+      ['require', 'module', 'exports'])(specifier => {
+        if (specifier === './CompileWorkerWire') return load('embedding/src/main/ets/CompileWorkerWire.ets');
+        if (specifier === './PayloadConsumption') return load('checked-worker/PayloadConsumption.ets');
+        const prefix = './deal-compiler/';
+        assert.ok(specifier.startsWith(prefix), specifier);
+        return require(path.join(compiler, 'arkts/src', specifier.slice(prefix.length) + '.ets'));
+      }, module, module.exports);
+    return module.exports;
+  }
+  return load('checked-worker/CheckedCompileWorkerWire.ets');
+}
+
+test('native checked-input accessor compiles the neutral numeric application without admission', t => {
+  // The candidate admission snapshot and the opt-in checked worker's exact
+  // compiler snapshot are independently selected. Use the explicit checked
+  // root when provided; otherwise only run if the candidate compiler still
+  // carries the checked worker's resolver contract.
+  const checkedCompiler = process.env.DEAL_NATIVE_CHECKED_COMPILER_ROOT || candidateCompiler;
+  const checkedTranspile = checkedCompiler === candidateCompiler ? transpileSource
+    : require(path.join(checkedCompiler, 'arkts/host-loader.cjs')).transpileSource;
+  const resolver = require(path.join(checkedCompiler, 'arkts/src/checker/module-resolver.ets'));
+  if (typeof resolver.ClosedModuleResolver !== 'function') {
+    t.skip('Set DEAL_NATIVE_CHECKED_COMPILER_ROOT to the exact checked worker compiler snapshot');
+    return;
+  }
+  const checked = JSON.parse(constant('checked_inputs'));
+  const assets = JSON.parse(constant('compile_assets'));
+  const [app, view] = fs.readFileSync(path.join(__dirname, '../android/TargetTransportChecks.kt'), 'utf8')
+    .split('"""').filter((_, index) => index === 1 || index === 3)
+    .map(text => text.trim() + '\n');
+  const imports = Object.keys(checked.externals);
+  const source = imports.map((specifier, index) =>
+    `import * as host${index} from "${specifier}";\n`).join('') + app;
+  const input = { modules: { experience: source }, sourceFiles: { experience: 'experience.deal' },
+    externals: {}, externalSourceFiles: {}, frameworkModules: {},
+    importTargets: { 'experience.deal': {} }, entryDeclarationSpecifiers: {}, pack: assets.pack };
+  for (const [name, framework] of Object.entries(assets.framework)) {
+    const file = `ui/${name}.deal`;
+    input.modules['ui.' + name] = framework;
+    input.sourceFiles['ui.' + name] = file;
+    input.frameworkModules[name] = file;
+    input.importTargets[file] = {};
+  }
+  input.importTargets['ui/reconcile.deal']['./core'] = 'ui/core.deal';
+  for (const [specifier, item] of Object.entries(checked.externals)) {
+    input.externals[specifier] = item.sourceText;
+    input.externalSourceFiles[specifier] = item.file;
+    input.importTargets[item.file] = {};
+  }
+  input.importTargets['experience.deal'] = Object.fromEntries(
+    Object.entries(checked.externals).map(([specifier, item]) => [specifier, item.file]));
+  const { compileCheckedWorkerRequest } = loadCheckedWorker(checkedCompiler, checkedTranspile);
+  const reply = JSON.parse(compileCheckedWorkerRequest(JSON.stringify({
+    reqId: 'checked-accessor', deal: source, dealui: view, assets: JSON.stringify(input) })));
+  assert.deepEqual(Object.keys(reply), ['reqId', 'resultJson']);
+  assert.equal(reply.reqId, 'checked-accessor');
+  const result = JSON.parse(reply.resultJson);
+  assert.equal(result.stage, 'checked-artifacts', JSON.stringify(result));
+  assert.equal(Object.hasOwn(result, 'accepted'), false);
+  assert.equal(Object.hasOwn(result, 'candidateId'), false);
+  assert.deepEqual(result.compilerFacts.imports, imports);
+  assert.ok(result.artifacts.some(module => module.modulePath === 'experience'
+    && module.sourcePath === 'experience.js'));
+  assert.match(result.checkpointSchemaJs, /^"use strict";\nmodule\.exports=/);
+
+  const artifacts = [...result.artifacts,
+    { sourcePath: 'deal/runtime.js', js: assets.runtime },
+    { sourcePath: 'checkpoint-schema.js', js: result.checkpointSchemaJs }];
+  const context = vm.createContext({});
+  vm.runInContext(constant('sandbox'), context);
+  context.factories = {};
+  for (const artifact of artifacts) {
+    context.factories[artifact.sourcePath] = vm.runInContext(
+      '(function(require,module,exports,process,console){\n' + artifact.js + '\n})', context);
+  }
+  const loaded = context.dealLoad(context.factories, 'experience_entry.js', 'experience.js');
+  assert.match(loaded.entry.bridgeSchemaDigest.$f(), /^[0-9a-f]{64}$/);
+  const initial = loaded.entry.bridgeInitialState.$f();
+  assert.equal(initial.value, 3);
+  assert.equal(loaded.entry.checkHandlerCount.$f(), 1);
+  const sample = loaded.entry.checkAction_0.$f();
+  assert.equal(sample.slot, -1);
+  assert.equal(loaded.entry.nextState.$f(initial, sample).value, 1);
+});
 // Native public async command/pump seam: actual bridge and compiled policy,
 // not a stub of refresh or a bootstrap injection.
 function catalogueHarness() {

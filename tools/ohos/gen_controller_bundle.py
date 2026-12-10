@@ -56,6 +56,27 @@ def checked_inputs(stage, inventory, sources):
                                            dependency, relative)
 
 
+def checked_bundle(checked):
+    """Exact fixed identity/declaration bytes for the native checked-input accessor.
+
+    This is deliberately separate from the legacy compile_assets shape: it
+    carries no application source, host declarations or provider policy.
+    """
+    return {
+        'format': checked['format'],
+        'application': checked['application'],
+        'externals': {
+            specifier: {
+                'file': item['file'],
+                'path': item['path'],
+                'sha256': item['sha256'],
+                'sourceText': item['sourceText'],
+            }
+            for specifier, item in sorted(checked['externals'].items())
+        },
+    }
+
+
 def stage_path(stage, relative):
     if not isinstance(relative, str) or not relative or '\\' in relative or '\0' in relative:
         raise ValueError(f'Invalid artifact path: {relative}')
@@ -345,6 +366,11 @@ def header(inventory):
         if key.startswith('framework/'):
             compile_assets['framework'][key[len('framework/'):-len('.deal')]] = item['sourceText']
     lines.append('static const char* const compile_assets =\n' + c_string(json.dumps(compile_assets, ensure_ascii=True)) + ';')
+    # Fixed checked application identity and exact admitted declaration bytes.
+    # This is an independent accessor, not a legacy compile-assets field or a
+    # second runtime; the host does not yet consume it.
+    lines.append('static const char* const checked_inputs =\n'
+                 + c_string(json.dumps(checked_bundle(inventory['checkedInputs']), ensure_ascii=True)) + ';')
     entries = {name: inventory['bundles'][name]['entryPath'] for name in BUNDLES}
     ui = [m['path'] for m in inventory['bundles']['application']['modules'] if m['modulePath'] == 'ui.core']
     if len(ui) != 1:

@@ -1489,6 +1489,16 @@ napi_value GetCompileAssets(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// Returns the validated fixed checked-input application identity and the exact
+// admitted declaration bytes from the native inventory. This is a passive
+// internal accessor: it registers no providers, admits no candidate and does
+// not compile or execute application source.
+napi_value GetCheckedInputs(napi_env env, napi_callback_info info) {
+  napi_value result = nullptr;
+  napi_create_string_utf8(env, embedding_native::checked_inputs, NAPI_AUTO_LENGTH, &result);
+  return result;
+}
+
 }  // namespace
 
 EXTERN_C_START
@@ -1504,6 +1514,7 @@ static napi_value Init(napi_env env, napi_value exports) {
       {"registerDeclarations", nullptr, RegisterDeclarations, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"storeCompiled", nullptr, StoreCompiled, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"getCompileAssets", nullptr, GetCompileAssets, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"getCheckedInputs", nullptr, GetCheckedInputs, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
   return exports;

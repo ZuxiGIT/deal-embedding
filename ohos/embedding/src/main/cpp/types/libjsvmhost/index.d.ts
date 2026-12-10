@@ -10,6 +10,7 @@ declare module 'libjsvmhost.so' {
     registerDeclarations(declsJson: string): string;
     storeCompiled(deal: string, dealui: string, compiled: string): string;
     getCompileAssets(): string;
+    getCheckedInputs(): string;
   }
   const bridge: JsvmHostBridge;
   export default bridge;
