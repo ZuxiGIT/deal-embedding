@@ -19,14 +19,18 @@ function load(relative, requires = {}, globals = {}) {
   }, ...Object.values(globals));
   return exports;
 }
-const protocol = load('tools/ohos/bridge/Protocol.ts', {}, { console: { info() {} } });
 const ets = 'ohos/embedding/src/main/ets/';
+const protocol = load(ets + 'Protocol.ts', {}, { console: { info() {} } });
 const SLOT = 17;
 const EPOCH = 2;
 function node(component, props = [], children = []) {
   return { component, props, children, structural: component, keyKind: 'none', keyNumber: 0, keyString: '' };
 }
 const tree = node('ui.Column', [], [node('ui.TextField', [{
+  name: 'label', kind: 'string', stringValue: 'Name', numberValue: 0, booleanValue: false, actionSlot: -1, actionBindings: {},
+}, {
+  name: 'value', kind: 'string', stringValue: '', numberValue: 0, booleanValue: false, actionSlot: -1, actionBindings: {},
+}, {
   name: 'onChange', kind: 'action', actionSlot: SLOT, actionBindings: {}, stringValue: '', numberValue: 0, booleanValue: false,
 }])]);
 

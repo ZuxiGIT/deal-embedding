@@ -89,38 +89,54 @@ export function parseLocalDateTime(text: string): number {
   return result;
 }
 
-// Component prop contracts (prop name -> kind). Prop kinds are 'number', 'string',
-// 'boolean' or 'action'; the compiled UI emits exactly the set the component declares.
-const COMPONENT_PROPS: Record<string, Record<string, string>> = {
-  'ui.Column': {}, 'ui.Card': {}, 'ui.Spinner': {},
-  'ui.Row': { minimumChildWidth: 'number' },
-  'ui.IntText': { value: 'number' }, 'ui.Time': { value: 'number' },
-  'ui.Text': { value: 'string' }, 'ui.Hero': { value: 'string' },
-  'ui.Heading': { value: 'string' }, 'ui.Caption': { value: 'string' },
-  'ui.Button': { text: 'string', enabled: 'boolean', onClick: 'action', accessibilityLabel: 'string' },
-  'ui.PrimaryAction': { text: 'string', enabled: 'boolean', onClick: 'action', accessibilityLabel: 'string' },
-  'ui.SecondaryAction': { text: 'string', enabled: 'boolean', onClick: 'action', accessibilityLabel: 'string' },
-  'ui.Toggle': { value: 'string', text: 'string', checked: 'boolean', onChange: 'action', accessibilityLabel: 'string' },
-  'ui.Option': { value: 'string', title: 'string', detail: 'string', price: 'string', meta: 'string', selected: 'boolean', enabled: 'boolean', onSelect: 'action', accessibilityLabel: 'string' },
-  'ui.Item': { value: 'string', title: 'string', detail: 'string', meta: 'string', trailing: 'string' },
-  'ui.IntField': { value: 'number', label: 'string', minimum: 'number', maximum: 'number', step: 'number', format: 'string', enabled: 'boolean', supporting: 'string', error: 'string', onChange: 'action', accessibilityLabel: 'string' },
-  'ui.TextField': { value: 'string', label: 'string', multiline: 'boolean', enabled: 'boolean', supporting: 'string', error: 'string', onChange: 'action', accessibilityLabel: 'string' },
-  'ui.SearchField': { value: 'string', label: 'string', multiline: 'boolean', enabled: 'boolean', supporting: 'string', error: 'string', onChange: 'action', accessibilityLabel: 'string' },
-  'ui.Choice': { value: 'string', label: 'string', first: 'string', second: 'string', third: 'string', onFirst: 'action', onSecond: 'action', onThird: 'action', accessibilityLabel: 'string' },
-  'ui.Filters': { selected: 'string', first: 'string', second: 'string', third: 'string', onFirst: 'action', onSecond: 'action', onThird: 'action', accessibilityLabel: 'string' },
-  'ui.Select': { value: 'string', label: 'string', options: 'string', enabled: 'boolean', onChange: 'action', accessibilityLabel: 'string' },
-  'ui.Notice': { text: 'string', tone: 'string' },
-  'ui.Progress': { label: 'string' },
-  'ui.Failure': { text: 'string', onRetry: 'action', accessibilityLabel: 'string' },
-  'ui.Section': { title: 'string', summary: 'string' },
-  'ui.KeyedList': { key: 'string' },
-  'ui.Money': { label: 'string', minorUnits: 'number', currency: 'string' },
-  'ui.Metric': { label: 'string', value: 'string', unit: 'string' },
-  'ui.Comparison': { status: 'string' }
-};
+// Only the transport vocabulary is needed here. The issued target, numerical
+// constraints, defaults and other semantic rules remain the responsibility of
+// validateRendererValues in the checked Session (see rendererContractScript).
+interface TransportProp { kind: string; required: boolean; }
+interface TransportComponent { props: Map<string, TransportProp>; children: Set<string> | null; }
+let snapshotDeclarations: ReadonlyMap<string, TransportComponent> | null = null;
 
-// Components that may carry children; all others must be leaves.
-const CHILD_COMPONENTS = new Set(['ui.Column', 'ui.Row', 'ui.Card', 'ui.Section', 'ui.KeyedList', 'ui.Option', 'ui.Item', 'ui.Comparison']);
+/**
+ * Install the canonical generated prop-declarations.json once, from trusted
+ * library inputs, in both the host and page Protocol modules before receiving
+ * any snapshots. This target-independent vocabulary contains no Session grants.
+ * It is not read from an envelope or from compiled application code.
+ */
+export function installSnapshotDeclarations(projection: string): void {
+  requireValue(snapshotDeclarations === null, 'Snapshot declarations already installed');
+  const declarations = record(JSON.parse(projection));
+  requireValue(declarations.version === 2 && Array.isArray(declarations.components), 'ADMISSION_PACK: snapshot declarations');
+  const components = new Map<string, TransportComponent>();
+  for (const value of declarations.components as unknown[]) {
+    const component = record(value);
+    requireValue(typeof component.component === 'string' && Array.isArray(component.props), 'ADMISSION_PACK: component declaration');
+    // Keep ArkWeb's qualified component spelling; do not rewrite the tree to
+    // Android's neutral renderer names or accept additional wire aliases.
+    const name = 'ui.' + component.component;
+    requireValue(!components.has(name), 'ADMISSION_PACK: duplicate component');
+    const props = new Map<string, TransportProp>();
+    for (const field of component.props as unknown[]) {
+      const p = record(field);
+      requireValue(typeof p.name === 'string' && !props.has(p.name) &&
+        ['number', 'string', 'boolean', 'action', 'json', 'numbers'].includes(p.kind as string), 'ADMISSION_PACK: prop declaration');
+      props.set(p.name as string, {
+        kind: p.kind === 'numbers' ? 'json' : p.kind as string,
+        required: p.optional !== true && !Object.prototype.hasOwnProperty.call(p, 'default')
+      });
+    }
+    const children = component.children === undefined ? null : new Set<string>();
+    if (children !== null) {
+      requireValue(Array.isArray(component.children), 'ADMISSION_PACK: child declaration');
+      for (const child of component.children as unknown[]) {
+        requireValue(typeof child === 'string', 'ADMISSION_PACK: child component');
+        children.add('ui.' + child);
+      }
+    }
+    components.set(name, { props, children });
+  }
+  requireValue(components.size > 0, 'ADMISSION_PACK: empty declarations');
+  snapshotDeclarations = components;
+}
 export interface Prop {
   name: string; kind: string; stringValue: string;
   numberValue: number; booleanValue: boolean; actionSlot: number; actionBindings: Record<string, unknown>;
@@ -159,13 +175,21 @@ function text(value: unknown, limit: number): boolean { return typeof value === 
 export function checkSnapshot(value: unknown): Snapshot {
   const snapshot = exact(value, ['tree', 'version', 'fault']);
   requireValue(integer(snapshot.version, 1) && text(snapshot.fault, 256), 'Invalid snapshot');
+  if (snapshotDeclarations === null) throw new Error('ADMISSION_PACK: snapshot declarations not installed');
+  const declarations = snapshotDeclarations;
   let count = 0;
-  const slots = new Set<number>();
   const identities = new Set<string>();
+  function finiteJson(value: unknown): boolean {
+    if (typeof value === 'number') return Number.isFinite(value);
+    if (Array.isArray(value)) return value.every(finiteJson);
+    if (value !== null && typeof value === 'object') return Object.values(value).every(finiteJson);
+    return true;
+  }
   function node(value: unknown, depth: number): void {
     requireValue(++count <= 32 && depth <= 8, 'Tree bound');
     const n = exact(value, ['component', 'structural', 'keyKind', 'keyNumber', 'keyString', 'props', 'children']);
-    requireValue(typeof n.component === 'string' && Object.prototype.hasOwnProperty.call(COMPONENT_PROPS, n.component), 'Unknown renderer capability');
+    const declared = typeof n.component === 'string' ? declarations.get(n.component) : undefined;
+    if (declared === undefined) throw new Error('Unknown renderer capability');
     requireValue(text(n.structural, 128), 'Invalid identity');
     requireValue(
       (n.keyKind === 'none' && n.keyNumber === 0 && n.keyString === '') ||
@@ -178,25 +202,34 @@ export function checkSnapshot(value: unknown): Snapshot {
     requireValue(!identities.has(identity), 'Invalid identity');
     identities.add(identity);
     requireValue(Array.isArray(n.props) && n.props.length <= 16 && Array.isArray(n.children), 'Invalid collections');
-    const allowed = COMPONENT_PROPS[n.component as string];
     const seen = new Set<string>();
     for (const value of n.props as unknown[]) {
       const p = exact(value, ['name', 'kind', 'stringValue', 'numberValue', 'booleanValue', 'actionSlot', 'actionBindings']);
       requireValue(text(p.name, 32) && !seen.has(p.name as string) && text(p.stringValue, 256) &&
-        typeof p.numberValue === 'number' && Number.isFinite(p.numberValue) && typeof p.booleanValue === 'boolean' && integer(p.actionSlot, -1) &&
-        typeof p.actionBindings === 'object' && p.actionBindings !== null, 'Invalid prop');
+        typeof p.numberValue === 'number' && Number.isFinite(p.numberValue) && typeof p.booleanValue === 'boolean' && integer(p.actionSlot, -1), 'Invalid prop');
+      // The Session retains captured bindings privately and publishes only slots.
+      exact(p.actionBindings, []);
       seen.add(p.name as string);
-      requireValue(Object.prototype.hasOwnProperty.call(allowed, p.name as string) && allowed[p.name as string] === p.kind, 'Prop contract');
+      const field = declared.props.get(p.name as string);
+      requireValue(field !== undefined && field.kind === p.kind, 'Prop contract');
       if (p.kind === 'action') {
         requireValue(integer(p.actionSlot), 'Invalid action');
-        slots.add(p.actionSlot as number);
+      } else {
+        requireValue(p.actionSlot === -1, 'Invalid inactive action slot');
       }
+      if (p.kind === 'json') requireValue(finiteJson(JSON.parse(p.stringValue as string)), 'Invalid JSON prop');
     }
-    requireValue(CHILD_COMPONENTS.has(n.component as string) || (n.children as unknown[]).length === 0, 'Leaf children');
-    for (const child of n.children as unknown[]) node(child, depth + 1);
+    for (const [name, field] of declared.props) {
+      requireValue(!field.required || seen.has(name), 'Missing required prop: ' + name);
+    }
+    for (const child of n.children as unknown[]) {
+      const c = record(child);
+      requireValue(declared.children !== null && (declared.children.size === 0 || declared.children.has(c.component as string)), 'Child contract');
+      node(child, depth + 1);
+    }
   }
+  // A snapshot has one declared root node, not necessarily a Column.
   node(snapshot.tree, 0);
-  requireValue((snapshot.tree as Tree).component === 'ui.Column', 'Root contract');
   return value as Snapshot;
 }
 // Runtime capability registry. The host validates and dispatches capabilities
