@@ -46,6 +46,7 @@ function load(relative) {
   const module = { exports: {} };
   vm.compileFunction(transpileSource(read(file), file), ['require', 'module', 'exports'])(specifier => {
     if (specifier === './CompileWorkerWire') return load('embedding/src/main/ets/CompileWorkerWire.ets');
+    if (specifier === './PayloadConsumption') return load('checked-worker/PayloadConsumption.ets');
     const prefix = './deal-compiler/';
     assert.ok(specifier.startsWith(prefix), specifier);
     return require(path.join(deal, 'arkts/src', specifier.slice(prefix.length) + '.ets'));
@@ -93,7 +94,7 @@ function run(input, view = dealui, deal = input.modules.app, reqId = 'c41') {
   return parsed;
 }
 
-function jvmFacts(t, input, view) {
+function jvmFacts(t, input, view, payloadOnly = false) {
   const classpath = process.env.DEAL_NATIVE_CHECKED_JVM_CLASSPATH;
   assert.ok(classpath, 'Set DEAL_NATIVE_CHECKED_JVM_CLASSPATH to the compiled JVM DEAL and Deal UI classes');
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'deal-worker-facts-'));
@@ -118,9 +119,12 @@ function jvmFacts(t, input, view) {
   write('deal.json', JSON.stringify({ languageVersion: '1.6', backend: 'js', moduleRoots: ['src'], externals }));
   write('src/app.dealui', view);
   write('src/platform.dealui-pack', input.pack);
-  execFileSync('java', ['-Ddeal.home=' + deal, '--class-path', classpath,
+  execFileSync('java', ['-Ddeal.home=' + deal, '-Dpayload.only=' + payloadOnly, '--class-path', classpath,
     path.join(__dirname, 'ManifestOracle.java'), project, path.join(project, 'src'), ...externalArgs],
   { encoding: 'utf8', timeout: 60000 });
+  const verdict = JSON.parse(read(path.join(project, 'payload-verdict.json')));
+  if (payloadOnly) return verdict;
+  assert.equal(verdict, null);
   const output = path.join(project, 'output');
   const artifacts = fs.readdirSync(output, { recursive: true }).filter(n => n.endsWith('.js'))
     .map(n => ({ sourcePath: n, js: read(path.join(output, n)) }));
@@ -275,6 +279,85 @@ export function change(state: AppState, action: Change): AppState { return {z:st
   assert.deepEqual(reply.compilerFacts.imports, ['./ui/values', 'embedding/graphics']);
   assert.deepEqual(reply.compilerFacts.declarations, ['z', 'value', 'a']);
   assert.notEqual(reply.compilerFacts.issuedPackDigest, edited.compilerFacts.issuedPackDigest);
+});
+
+test('payload consumption agrees with the actual JVM rule for lowered events', t => {
+  const logic = `export class Row { id: number; }
+export class AppState { value: number; rows: Row[]; }
+export class Change { value: number; }
+export class Back {}
+export function initialState(): AppState { return {value:3, rows:[]}; }
+// @ui-update
+export function change(state: AppState, action: Change): AppState { return state; }
+// @ui-update
+export function back(state: AppState, action: Back): AppState { return state; }
+`;
+  const field = fields => `ui.NumberField(label:"Value",value:state.value,minimum:0,maximum:99,onChange:action app.Change {${fields}})`;
+  const back = 'ui.BackHandler(onBack:action app.Back {})';
+  const head = 'import * as app from "./app";\nimport * as ui from "./platform.dealui-pack";\n';
+  const rootView = body => '// @ui-root\nexport view Panel(state: app.AppState): View { ui.Column() { ' + body + ' ' + back + ' } }';
+  const cases = [
+    ['direct', field('value:payload'), '', true],
+    ['empty', field(''), '', false],
+    ['constant', field('value:1'), '', false],
+    ['state-only', field('value:state.value'), '', false],
+    ['binary', field('value:payload + 1'), '', true],
+    ['unary', field('value:-payload'), '', true],
+    ['scope', 'Inner(state:state)', 'view Inner(state: app.AppState): View { '+field('value:1')+' }\n', false],
+    ['then', 'When(true) { '+field('value:1')+' } Else { '+field('value:payload')+' }', '', false],
+    ['else', 'When(true) { '+field('value:payload')+' } Else { '+field('value:1')+' }', '', false],
+    ['each', 'ForEach(state.rows, row: app.Row, key: row.id) { '+field('value:row.id')+' }', '', false],
+    ['each-payload', 'ForEach(state.rows, row: app.Row, key: row.id) { '+field('value:payload')+' }', '', true],
+    ['omitted optional field', field(''), '', false],
+  ];
+  for (const [name, body, prefix, valid] of cases) {
+    const action = name === 'empty' ? 'class Change {}' : name === 'omitted optional field'
+      ? 'class Change { value?: number; }' : 'class Change { value: number; }';
+    const input = frozenInputs(logic.replace('class Change { value: number; }', action));
+    input.externals['embedding/graphics'] = graphics;
+    input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
+    input.importTargets['contracts/graphics.d.deal'] = {};
+    const view = head + prefix + rootView(body);
+    const expected = jvmFacts(t, input, view, true);
+    assert.equal(expected === null, valid, name);
+    const reply = run(input, view);
+    assert.equal(reply.stage, valid ? 'checked-artifacts' : 'checked-refused', name);
+    // JVM allows omission of an optional action field; this pinned native UI
+    // checker requires exact field names and refuses before building that graph.
+    if (name === 'omitted optional field') {
+      refused(reply, /Arguments must exactly match declared names/, 'ui-diagnostic-v3-unavailable');
+      continue;
+    }
+    if (!valid) assert.equal(reply.reason, 'payload-unconsumed', name + ': ' + reply.detail);
+    if (valid) artifactExports(reply);
+    else {
+      refused(reply, /PAYLOAD_UNCONSUMED NumberField.onChange/, 'payload-unconsumed');
+      assert.equal(reply.detail, expected.slice(0, 512), name);
+    }
+  }
+});
+
+test('payload refusal avoids spelling lossy pack types while matching the JVM decision', t => {
+  const numberField = 'component NumberField(props: NumberFieldProps): View { event onChange(payload: number);';
+  assert.ok(pack.includes(numberField));
+  const view = dealui.replace('value:payload', 'value:1');
+  assert.notEqual(view, dealui);
+  for (const [annotation, jvmType] of [['number[][]', 'number[][]'], ['unknown | null', 'unknown'],
+    ['number[] | null', 'number[] | null']]) {
+    const input = frozenInputs();
+    input.externals['embedding/graphics'] = graphics;
+    input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
+    input.importTargets['contracts/graphics.d.deal'] = {};
+    input.pack = pack.replace(numberField, numberField.replace('payload: number', 'payload: ' + annotation));
+    const expected = jvmFacts(t, input, view, true);
+    assert.match(expected, /^PAYLOAD_UNCONSUMED NumberField\.onChange:/, annotation);
+    const jvmGuidance = 'This event supplies ' + jvmType + ';';
+    assert.ok(expected.includes(jvmGuidance), expected);
+    const reply = run(input, view);
+    refused(reply, /PAYLOAD_UNCONSUMED NumberField\.onChange/, 'payload-unconsumed');
+    assert.equal(reply.detail, expected.replace(jvmGuidance, 'This event supplies a payload of the declared event type;')
+      .slice(0, 512), annotation);
+  }
 });
 
 test('relative nominal fields refuse digest generation with the relative worker application path', () => {

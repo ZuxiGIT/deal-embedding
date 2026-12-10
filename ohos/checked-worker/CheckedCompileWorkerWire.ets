@@ -7,7 +7,7 @@ import { ClosedModuleResolver } from './deal-compiler/checker/module-resolver';
 import { UiChecker } from './deal-compiler/dealui/checker';
 import { UiDiagnostic } from './deal-compiler/dealui/diagnostic';
 import { generateUiChecked, UiGenerationSources } from './deal-compiler/dealui/generate-ui';
-import { CheckedMetadata } from './deal-compiler/dealui/model';
+import { CheckedMetadata, PackModule } from './deal-compiler/dealui/model';
 import { UiParser } from './deal-compiler/dealui/parser';
 import { CompilerDiagnostic } from './deal-compiler/diagnostics/compiler-diagnostic';
 import { DiagnosticStructuredOutput } from './deal-compiler/diagnostics/diagnostic-structured-output';
@@ -15,6 +15,7 @@ import { Lexer } from './deal-compiler/lexer/lexer';
 import { Parser } from './deal-compiler/parser/parser';
 import { compileProjectWithCheckpointJson } from './deal-compiler/project/compile';
 import { ModuleRegistry, ProjectModuleInput } from './deal-compiler/project/registry';
+import { unconsumedPayload } from './PayloadConsumption';
 
 const APP_MODULE: string = 'app';
 const APP_FILE: string = 'app.deal';
@@ -90,7 +91,7 @@ class CompilerFacts {
   readonly issuedPackDigest: string;
   readonly issuedPackVersion: string;
 
-  constructor(submitted: ProgramNode, augmented: ProgramNode, metadata: CheckedMetadata, packSource: string) {
+  constructor(submitted: ProgramNode, augmented: ProgramNode, metadata: CheckedMetadata, pack: PackModule) {
     for (const statement of submitted.statements) {
       if (statement instanceof ImportDeclaration) this.imports.push(statement.modulePath);
     }
@@ -102,7 +103,6 @@ class CompilerFacts {
     }
     metadata.packDigests.forEach((digest: string) => { this.packDigests.push(digest); });
     metadata.packVersions.forEach((version: string) => { this.packVersions.push(version); });
-    const pack = UiParser.parsePack(APP_FILE + '.pack', packSource);
     this.issuedPackDigest = pack.digest;
     this.issuedPackVersion = pack.version;
   }
@@ -261,6 +261,9 @@ function compileChecked(deal: string, dealui: string, inputsJson: string): strin
   if (generated === null || checked.diagnostics.length !== 0) {
     return sourceFailure(checked.diagnostics, sources);
   }
+  const issuedPack = UiParser.parsePack(APP_FILE + '.pack', pack);
+  const payloadFailure = unconsumedPayload(generated.checked, issuedPack);
+  if (payloadFailure !== null) return refusal('payload-unconsumed', payloadFailure);
   masked.set(APP_MODULE, (masked.get(APP_MODULE) as string) + generated.augmentation);
   masked.set(ENTRY_MODULE, generated.source);
   files.set(ENTRY_MODULE, ENTRY_FILE);
@@ -321,7 +324,7 @@ function compileChecked(deal: string, dealui: string, inputsJson: string): strin
     return refusal('compiler-contract', 'No compiler-issued checkpoint schema');
   }
   const compilerFacts = new CompilerFacts(programs.get(APP_FILE) as ProgramNode, app,
-    generated.checked.metadata, pack);
+    generated.checked.metadata, issuedPack);
   return JSON.stringify({ stage: 'checked-artifacts', diagnostics: report, artifacts: artifacts,
     checkpointSchemaJs: checkpointSchemaJs, compilerFacts: compilerFacts });
 }

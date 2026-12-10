@@ -66,6 +66,16 @@ public class ManifestOracle {
         String submitted = UiSourceGenerator.compilerSource(deal);
         var generated = UiSourceGenerator.generate(view, Files.readString(view), app, deal,
                 Map.of("./platform.dealui-pack", pack), framework, externals);
+        // Invoke the actual embedding validation on the lowered JVM graph.
+        try {
+            PayloadConsumption.verify(generated.checked(), pack);
+        } catch (IllegalStateException failure) {
+            if (!failure.getMessage().startsWith("PAYLOAD_UNCONSUMED ")) throw failure;
+            Files.writeString(project.resolve("payload-verdict.json"), quote(failure.getMessage()));
+            return;
+        }
+        Files.writeString(project.resolve("payload-verdict.json"), "null");
+        if (Boolean.getBoolean("payload.only")) return;
         String augmented = submitted + generated.augmentation();
         var imports = parse(app, submitted).statements().stream()
                 .filter(ImportDeclaration.class::isInstance).map(ImportDeclaration.class::cast)
