@@ -2,11 +2,13 @@
 // This is not a CheckerReply, does not execute the candidate, and cannot admit
 // an Experience. The existing worker owns reqId and timing correlation.
 import { WireDescriptor, wireByteLength } from './CompileWorkerWire';
-import { ImportDeclaration, ProgramNode } from './deal-compiler/ast/nodes';
+import { ClassDeclaration, ExportDeclaration, ImportDeclaration, ProgramNode } from './deal-compiler/ast/nodes';
 import { ClosedModuleResolver } from './deal-compiler/checker/module-resolver';
 import { UiChecker } from './deal-compiler/dealui/checker';
 import { UiDiagnostic } from './deal-compiler/dealui/diagnostic';
 import { generateUiChecked, UiGenerationSources } from './deal-compiler/dealui/generate-ui';
+import { CheckedMetadata } from './deal-compiler/dealui/model';
+import { UiParser } from './deal-compiler/dealui/parser';
 import { CompilerDiagnostic } from './deal-compiler/diagnostics/compiler-diagnostic';
 import { DiagnosticStructuredOutput } from './deal-compiler/diagnostics/diagnostic-structured-output';
 import { Lexer } from './deal-compiler/lexer/lexer';
@@ -74,6 +76,36 @@ function parseSource(source: string, file: string, diagnostics: CompilerDiagnost
   const parsed = new Parser(lexed.tokens, file, lexed.directiveEvents, true).parse();
   diagnostics.push(...lexed.diagnostics, ...parsed.diagnostics);
   return parsed.program;
+}
+
+// Match the compiler-owned projection of Android's ExperienceCompiler. Raw
+// imports come from the submitted application, and declarations from the
+// augmented application actually passed to the project compiler. Neither
+// establishes the issued provider set, composition, target or admission.
+class CompilerFacts {
+  readonly imports: string[] = [];
+  readonly declarations: string[] = [];
+  readonly packDigests: string[] = [];
+  readonly packVersions: string[] = [];
+  readonly issuedPackDigest: string;
+  readonly issuedPackVersion: string;
+
+  constructor(submitted: ProgramNode, augmented: ProgramNode, metadata: CheckedMetadata, packSource: string) {
+    for (const statement of submitted.statements) {
+      if (statement instanceof ImportDeclaration) this.imports.push(statement.modulePath);
+    }
+    for (const statement of augmented.statements) {
+      const declaration = statement instanceof ExportDeclaration ? statement.declaration : statement;
+      if (declaration instanceof ClassDeclaration && declaration.name === 'AppState') {
+        for (const field of declaration.fields) this.declarations.push(field.name);
+      }
+    }
+    metadata.packDigests.forEach((digest: string) => { this.packDigests.push(digest); });
+    metadata.packVersions.forEach((version: string) => { this.packVersions.push(version); });
+    const pack = UiParser.parsePack(APP_FILE + '.pack', packSource);
+    this.issuedPackDigest = pack.digest;
+    this.issuedPackVersion = pack.version;
+  }
 }
 
 // The project compiler checks an exact external key before its implementation
@@ -285,6 +317,8 @@ function compileChecked(deal: string, dealui: string, inputsJson: string): strin
   if (typeof checkpointSchemaJs !== 'string' || checkpointSchemaJs.length === 0) {
     return refusal('compiler-contract', 'No compiler-issued checkpoint schema');
   }
+  const compilerFacts = new CompilerFacts(programs.get(APP_FILE) as ProgramNode, app,
+    generated.checked.metadata, pack);
   return JSON.stringify({ stage: 'checked-artifacts', diagnostics: report, artifacts: artifacts,
-    checkpointSchemaJs: checkpointSchemaJs });
+    checkpointSchemaJs: checkpointSchemaJs, compilerFacts: compilerFacts });
 }

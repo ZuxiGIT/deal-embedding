@@ -1,6 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
@@ -88,11 +89,44 @@ function run(input, view = dealui, deal = input.modules.app, reqId = 'c41') {
   for (const forbidden of ['result', 'fixtureJs', 'manifest', 'schema', 'candidateId', 'accepted']) {
     assert.equal(Object.hasOwn(parsed, forbidden), false);
   }
+  if (parsed.stage !== 'checked-artifacts') assert.equal(Object.hasOwn(parsed, 'compilerFacts'), false);
   return parsed;
+}
+
+function jvmFacts(t, input, view) {
+  const classpath = process.env.DEAL_NATIVE_CHECKED_JVM_CLASSPATH;
+  assert.ok(classpath, 'Set DEAL_NATIVE_CHECKED_JVM_CLASSPATH to the compiled JVM DEAL and Deal UI classes');
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'deal-worker-facts-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  function write(relative, text) {
+    const file = path.join(project, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  }
+  for (const [module, text] of Object.entries(input.modules)) write('src/' + input.sourceFiles[module], text);
+  // The JVM UI checker loads this framework declaration from its framework root.
+  // These fixtures do not import host/storage in either compilation.
+  write('src/ui/host/storage.d.deal', read(path.join(ui, 'ui/host/storage.d.deal')));
+  const externals = {};
+  const externalArgs = [];
+  for (const [specifier, text] of Object.entries(input.externals)) {
+    const declaration = input.externalSourceFiles[specifier];
+    write(declaration, text);
+    externals[specifier] = { declaration };
+    externalArgs.push(specifier, declaration);
+  }
+  write('deal.json', JSON.stringify({ languageVersion: '1.6', backend: 'js', moduleRoots: ['src'], externals }));
+  write('src/app.dealui', view);
+  write('src/platform.dealui-pack', input.pack);
+  execFileSync('java', ['-Ddeal.home=' + deal, '--class-path', classpath,
+    path.join(__dirname, 'ManifestOracle.java'), project, path.join(project, 'src'), ...externalArgs],
+  { encoding: 'utf8', timeout: 60000 });
+  return JSON.parse(read(path.join(project, 'compiler-facts.json')));
 }
 
 function artifactExports(reply) {
   assert.equal(reply.stage, 'checked-artifacts', JSON.stringify(reply.diagnostics ?? reply));
+  assert.deepEqual(Object.keys(reply).sort(), ['artifacts', 'checkpointSchemaJs', 'compilerFacts', 'diagnostics', 'stage']);
   assert.deepEqual(reply.diagnostics, { version: 3, status: 'accepted', files: [], diagnostics: [] });
   assert.equal(reply.artifacts.some(m => /checkpoint-schema/.test(m.sourcePath)), false);
   assert.match(reply.checkpointSchemaJs, /^"use strict";\nmodule\.exports=/);
@@ -139,9 +173,16 @@ export function applyCompletion(state: AppState, action: Completed): AppState {
   return input;
 }
 
-test('correlated checked artifacts execute genuine numeric checker exports, never admit', () => {
+test('correlated checked artifacts execute genuine numeric checker exports, never admit', t => {
   const input = frozenInputs();
+  // Like ExperienceCompiler, the JVM UI checker needs the pack's graphics
+  // declaration even though this application's source does not import it.
+  input.externals['embedding/graphics'] = graphics;
+  input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.importTargets['contracts/graphics.d.deal'] = {};
   const reply = run(input);
+  assert.deepEqual(reply.compilerFacts, jvmFacts(t, input, dealui));
+  assert.deepEqual(reply.compilerFacts.imports, []);
   const { entry } = artifactExports(reply);
   assert.deepEqual(reply.artifacts.map(m => m.modulePath).sort(),
     ['experience_entry', ...Object.keys(input.modules)].sort());
@@ -158,20 +199,50 @@ test('correlated checked artifacts execute genuine numeric checker exports, neve
   assert.equal(entry.bridgeSchemaDigest, undefined);
 });
 
-test('real external nominal completion uses selected declaration and application provider bytes', () => {
+test('real external nominal completion uses selected declaration and application provider bytes', t => {
   const input = withGraphics();
   const key = 'ui.values';
   input.modules.app = 'import * as fmt from "./ui/values";\n' + input.modules.app
     .replace('return {value: action.pointer.id};', 'return {value: action.pointer.id + fmt.addend()};');
   input.modules[key] += '\nexport function addend(): number { return 11; }\n';
   input.importTargets['app.deal']['./ui/values'] = 'ui/values.deal';
-  const { entry } = artifactExports(run(input, effectView));
+  const reply = run(input, effectView);
+  assert.deepEqual(reply.compilerFacts, jvmFacts(t, input, effectView));
+  const { entry } = artifactExports(reply);
   assert.equal(entry.checkHandlerCount.$f(), 2);
   const sample = entry.checkAction_1.$f();
   assert.equal(sample.slot, -1);
   const pointer = sample.nominal1.pointer;
   assert.deepEqual([pointer.phase, pointer.id, pointer.x, pointer.y], ['12', 1, 1, 1]);
   assert.equal(entry.nextState.$f(entry.bridgeInitialState.$f(), sample).value, 12);
+});
+
+test('compiler facts preserve source import and field order, not incidental text or registry entries', t => {
+  const input = frozenInputs(`import * as fmt from "./ui/values";
+import * as graphics from "embedding/graphics";
+// import * as ignored from "host/comment";
+export class AppState { z: string; value: number; a?: boolean; }
+export class Change { value: number; }
+export function initialState(): AppState { return {z:"import host/string", value:3}; }
+// @ui-update
+export function change(state: AppState, action: Change): AppState { return {z:state.z, value:action.value}; }
+`);
+  input.externals['embedding/graphics'] = graphics;
+  input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.entryDeclarationSpecifiers['contracts/graphics.d.deal'] = 'embedding/graphics';
+  input.importTargets['app.deal'] = { './ui/values': 'ui/values.deal', 'embedding/graphics': 'contracts/graphics.d.deal' };
+  input.importTargets['contracts/graphics.d.deal'] = {};
+  input.pack += '\n// Distinct issued pack bytes.\n';
+  // An unused supplied declaration does not masquerade as an application import.
+  input.externals['host/unused'] = 'export function unused(): Promise<number>;';
+  input.externalSourceFiles['host/unused'] = 'contracts/unused.d.deal';
+  input.importTargets['contracts/unused.d.deal'] = {};
+  const reply = run(input);
+  artifactExports(reply);
+  assert.deepEqual(reply.compilerFacts, jvmFacts(t, input, dealui));
+  assert.deepEqual(reply.compilerFacts.imports, ['./ui/values', 'embedding/graphics']);
+  assert.deepEqual(reply.compilerFacts.declarations, ['z', 'value', 'a']);
+  assert.notEqual(reply.compilerFacts.issuedPackDigest, createHash('sha256').update(pack).digest('hex'));
 });
 
 test('selected framework bytes are used both in original modules and flattened entry', () => {
