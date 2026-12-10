@@ -5,8 +5,8 @@
 // fresh workspace or silently discarded.
 import util from '@ohos.util';
 import { SavedRecordCodec } from './SavedRecord';
-import { SavedWorkspace, SavedWorkspaceCodec, SavedWorkspaceFailure } from './SavedWorkspace';
-import { PrivateRecordFailure, PrivateRecordFile } from './PrivateRecordFile';
+import { SavedWorkspace, SavedWorkspaceCodec, SavedWorkspaceFailure, SavedWorkspaceSource } from './SavedWorkspace';
+import { PrivateRecordFailure, PrivateRecordFile, equalRecordBytes } from './PrivateRecordFile';
 
 // A storage locator and the identity recorded inside it are different facts.
 // A name is a safe file component, not necessarily an Experience ID.
@@ -29,6 +29,16 @@ export class SavedWorkspaceRead {
   constructor(bytes: ArrayBuffer, workspace: SavedWorkspace) {
     this.bytes = bytes;
     this.workspace = workspace;
+  }
+}
+
+export class SavedWorkspaceSourceRead {
+  readonly bytes: ArrayBuffer;
+  readonly source: SavedWorkspaceSource;
+
+  constructor(bytes: ArrayBuffer, source: SavedWorkspaceSource) {
+    this.bytes = bytes;
+    this.source = source;
   }
 }
 
@@ -72,17 +82,46 @@ export class PrivateWorkspaceFile {
     return new SavedWorkspaceRead(bytes, this.codec.decode(workspaceText(bytes)));
   }
 
+  async readExpected(expected: ArrayBuffer): Promise<SavedWorkspace> {
+    const exact: ArrayBuffer = expected.slice(0);
+    const bytes: ArrayBuffer | null = await this.file.read();
+    if (bytes === null || !equalRecordBytes(exact, bytes)) {
+      throw new PrivateRecordFailure('Private workspace no longer matches expected bytes');
+    }
+    return this.codec.decode(workspaceText(bytes));
+  }
+
+  // Cold bootstrap needs source and metadata, not a compatibility verdict.
+  // Retain the exact bytes as the subsequent deletion/write precondition.
+  async readSource(): Promise<SavedWorkspaceSourceRead | null> {
+    const bytes: ArrayBuffer | null = await this.file.read();
+    if (bytes === null) return null;
+    return new SavedWorkspaceSourceRead(bytes, this.codec.decodeSource(workspaceText(bytes)));
+  }
+
+  async remove(expected: ArrayBuffer): Promise<void> {
+    // Readable metadata/source suffices for explicit forget; do not require
+    // compatible state to remove an explicitly selected saved Experience.
+    const exact: ArrayBuffer = expected.slice(0);
+    this.codec.decodeSource(workspaceText(exact));
+    await this.file.remove(exact);
+  }
+
   // First persist only; refuses to replace any existing record. This is a new
   // write, so the codec requires the explicit issued screen/chat/card target.
-  async create(workspace: SavedWorkspace): Promise<void> {
-    await this.file.create(utf8(this.codec.encode(workspace)));
+  async create(workspace: SavedWorkspace): Promise<ArrayBuffer> {
+    const bytes: ArrayBuffer = utf8(this.codec.encode(workspace));
+    await this.file.create(bytes);
+    return bytes;
   }
 
   // Replace the complete record after validating the exact bytes previously
   // read. This is a new write, so the codec requires the issued target; it
   // never merges fields, creates a missing record or truncates.
-  async replace(expected: ArrayBuffer, workspace: SavedWorkspace): Promise<void> {
-    await this.file.replace(expected, utf8(this.codec.encode(workspace)));
+  async replace(expected: ArrayBuffer, workspace: SavedWorkspace): Promise<ArrayBuffer> {
+    const bytes: ArrayBuffer = utf8(this.codec.encode(workspace));
+    await this.file.replace(expected, bytes);
+    return bytes;
   }
 
   // Ordinary checkpoint update. The retained source, metadata and
@@ -93,10 +132,12 @@ export class PrivateWorkspaceFile {
   // text is preserved rather than cleared; '' is an explicit empty checkpoint.
   // A historical null/empty target is preserved as a stored fact; this does
   // not admit or mount anything.
-  async checkpoint(expected: ArrayBuffer, value: string | null): Promise<void> {
+  async checkpoint(expected: ArrayBuffer, value: string | null): Promise<ArrayBuffer> {
     const exact: ArrayBuffer = expected.slice(0);
     const existing: SavedWorkspace = this.codec.decode(workspaceText(exact));
-    await this.file.replace(exact, utf8(this.codec.encodeHistorical(existing.withCheckpoint(value))));
+    const bytes: ArrayBuffer = utf8(this.codec.encodeHistorical(existing.withCheckpoint(value)));
+    await this.file.replace(exact, bytes);
+    return bytes;
   }
 }
 

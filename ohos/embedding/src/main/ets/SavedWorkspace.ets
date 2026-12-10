@@ -36,30 +36,39 @@ export class SavedSource {
   }
 }
 
+// Source inventory is independent of compatibility/target/checkpoint decoding.
+// Keep the shared metadata/source parser in this codec for both read paths.
+export class SavedWorkspaceSource {
+  readonly id: string;
+  readonly title: string;
+  readonly origin: string;
+  readonly attempts: number;
+  readonly source: SavedSource;
+
+  constructor(id: string, title: string, origin: string, attempts: number, source: SavedSource) {
+    this.id = id;
+    this.title = title;
+    this.origin = origin;
+    this.attempts = attempts;
+    this.source = source;
+  }
+}
+
 // One whole saved record. The target is the explicit issued screen/chat/card
 // target of a new write. A record decoded from earlier storage may instead
 // carry null (also a missing key) or an empty string: those historical facts
 // are preserved exactly by an ordinary checkpoint update and do not imply
 // admission or a live Session. The checkpoint is opaque text: it may be a codec
 // document, a fragment or an unsupported value, and is never interpreted here.
-export class SavedWorkspace {
-  readonly id: string;
-  readonly title: string;
-  readonly origin: string;
-  readonly attempts: number;
+export class SavedWorkspace extends SavedWorkspaceSource {
   readonly target: string | null;
-  readonly source: SavedSource;
   readonly record: SavedRecord;
   readonly checkpoint: string | null;
 
   constructor(id: string, title: string, origin: string, attempts: number, target: string | null,
     source: SavedSource, record: SavedRecord, checkpoint: string | null) {
-    this.id = id;
-    this.title = title;
-    this.origin = origin;
-    this.attempts = attempts;
+    super(id, title, origin, attempts, source);
     this.target = target;
-    this.source = source;
     this.record = record;
     this.checkpoint = checkpoint;
   }
@@ -279,25 +288,37 @@ export class SavedWorkspaceCodec {
     return root;
   }
 
-  decode(value: string): SavedWorkspace {
-    const root: Record<string, Object | null> = this.decodeEnvelope(value);
+  // Bootstrap retains readable sources even when strict decoding will reject
+  // the compatibility record, historical target or checkpoint.
+  decodeSource(value: string): SavedWorkspaceSource {
+    return this.sourceFromEnvelope(this.decodeEnvelope(value));
+  }
+
+  private sourceFromEnvelope(root: Record<string, Object | null>): SavedWorkspaceSource {
     const id: string = requiredText(root['id'], 'id');
     const title: string = optionalText(root['title'], 'Workspace', 'title');
     const origin: string = originValue(root['origin']);
     const attempts: number = attemptsValue(root['attempts']);
-    const target: string | null = nullableText(root['target'], 'target');
     const rawSource: Record<string, Object | null> | null = objectValue(root['source']);
     if (rawSource === null) {
       throw new SavedWorkspaceFailure(INCOMPATIBLE, 'Saved workspace is incompatible: it records no source pair');
     }
     const source: SavedSource = new SavedSource(requiredText(rawSource['deal'], 'source deal'),
       requiredText(rawSource['ui'], 'source ui'));
+    return new SavedWorkspaceSource(id, title, origin, attempts, source);
+  }
+
+  decode(value: string): SavedWorkspace {
+    const root: Record<string, Object | null> = this.decodeEnvelope(value);
+    const retained: SavedWorkspaceSource = this.sourceFromEnvelope(root);
+    const target: string | null = nullableText(root['target'], 'target');
     const rawRecord: Record<string, Object | null> | null = objectValue(root['record']);
     if (rawRecord === null) {
       throw new SavedWorkspaceFailure(INCOMPATIBLE, 'Saved workspace is incompatible: it records no saved record');
     }
     const record: SavedRecord = this.records.decode(JSON.stringify(rawRecord));
     const checkpoint: string | null = nullableText(root['checkpoint'], 'checkpoint');
-    return new SavedWorkspace(id, title, origin, attempts, target, source, record, checkpoint);
+    return new SavedWorkspace(retained.id, retained.title, retained.origin, retained.attempts, target,
+      retained.source, record, checkpoint);
   }
 }

@@ -11,15 +11,30 @@ function isRecordName(name: string): boolean {
   return /^[A-Za-z0-9_-]{1,128}$/.test(name);
 }
 
+export function equalRecordBytes(left: ArrayBuffer, right: ArrayBuffer): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  const a: Uint8Array = new Uint8Array(left);
+  const b: Uint8Array = new Uint8Array(right);
+  for (let i: number = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export class PrivateRecordFailure extends Error {
   readonly code: string = 'STORAGE_FAILED';
 
-  constructor(message: string) {
+  // A successful directory-entry mutation followed by an error leaves the
+  // durable result unconfirmed. Owners must not continue from stale inventory.
+  readonly unconfirmedMutation: boolean;
+
+  constructor(message: string, unconfirmedMutation: boolean = false) {
     super(message);
+    this.unconfirmedMutation = unconfirmedMutation;
   }
 }
 
-// Internal, schema-neutral private-file mechanism. The future saved-record
+// Internal, schema-neutral private-file mechanism. The saved-workspace
 // codec supplies and validates the complete bytes; existence is not evidence
 // of compatible state, successful preparation, or permission to mount.
 // filesDir must be the trusted host's existing local application filesDir.
@@ -125,42 +140,46 @@ export class PrivateRecordFile {
     await this.publish(value, expected);
   }
 
+  // Forget only the exact existing record, never the permanent writer lock
+  // or other entries. A successful unlink is not confirmation until the
+  // directory has been synced. No retries infer success from absence.
+  async remove(expected: ArrayBuffer): Promise<void> {
+    let mutated: boolean = false;
+    try {
+      if (expected.byteLength > this.maximumBytes) {
+        throw new PrivateRecordFailure('Invalid private record byte length');
+      }
+      const previous: ArrayBuffer = expected.slice(0);
+      await this.withWriter(async (): Promise<void> => {
+        await this.requireCurrent(previous);
+        await fs.unlink(this.path);
+        mutated = true;
+        await this.syncDirectory();
+      });
+    } catch (_) {
+      throw new PrivateRecordFailure('Cannot remove private record; deletion not confirmed', mutated);
+    }
+  }
+
   // Successful completion requires full write, fsync, close, rename and parent
   // directory sync. A failure after rename may leave a complete record; the
   // caller must report failure, not delete it or retry as a fresh start.
   private async publish(value: ArrayBuffer, expected: ArrayBuffer | null): Promise<void> {
+    let mutated: boolean = false;
     try {
       if (value.byteLength === 0 || value.byteLength > this.maximumBytes ||
         (expected !== null && expected.byteLength > this.maximumBytes)) {
         throw new PrivateRecordFailure('Invalid private record byte length');
       }
-      // Copy before the first await so mutable caller buffers cannot alter
-      // the content after the operation was admitted to this mechanism.
+      // Copy before the first await so caller buffers cannot change after
+      // admission. The writer lock holds the precondition through publication.
       const bytes: ArrayBuffer = value.slice(0);
       const previous: ArrayBuffer | null = expected === null ? null : expected.slice(0);
-      const parent: fs.Stat = await fs.lstat(this.directory);
-      if (!parent.isDirectory()) throw new PrivateRecordFailure('Private record directory unavailable');
-      const lock: fs.File = await fs.open(this.path + '.lock',
-        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
-      try {
-        if (!(await fs.stat(lock.fd)).isFile()) throw new PrivateRecordFailure('Invalid private record lock');
-        lock.tryLock(true);
+      await this.withWriter(async (): Promise<void> => {
         if (previous === null) {
           if (await this.exists()) throw new PrivateRecordFailure('Private record already exists');
         } else {
-          // Use the same bounded, byte-preserving read and file checks as
-          // restore. All cooperating writers share this lock.
-          const current: ArrayBuffer | null = await this.read();
-          if (current === null || current.byteLength !== previous.byteLength) {
-            throw new PrivateRecordFailure('Private record no longer matches expected bytes');
-          }
-          const actualBytes: Uint8Array = new Uint8Array(current);
-          const expectedBytes: Uint8Array = new Uint8Array(previous);
-          for (let i: number = 0; i < actualBytes.length; i++) {
-            if (actualBytes[i] !== expectedBytes[i]) {
-              throw new PrivateRecordFailure('Private record no longer matches expected bytes');
-            }
-          }
+          await this.requireCurrent(previous);
         }
         const staging: string = await fs.mkdtemp(this.path + '.pending-XXXXXX');
         try {
@@ -175,25 +194,57 @@ export class PrivateRecordFile {
             await fs.close(file);
           }
           // Same-filesystem rename publishes the complete record at once.
-          // The lock keeps the destination precondition valid through rename.
           await fs.rename(temporary, this.path);
+          mutated = true;
         } finally {
           // Only remove this attempt's unique temporary directory, never
           // old pending data, the final record, or another writer's lock.
           await fs.rmdir(staging);
         }
-        const directory: fs.File = await fs.open(this.directory, fs.OpenMode.READ_ONLY | fs.OpenMode.DIR | fs.OpenMode.NOFOLLOW);
-        try {
-          await fs.fsync(directory.fd);
-        } finally {
-          await fs.close(directory);
-        }
+        await this.syncDirectory();
+      });
+    } catch (_) {
+      throw new PrivateRecordFailure('Cannot publish private record; save not confirmed', mutated);
+    }
+  }
+
+  private async requireCurrent(expected: ArrayBuffer): Promise<void> {
+    const current: ArrayBuffer | null = await this.read();
+    if (current === null || !equalRecordBytes(current, expected)) {
+      throw new PrivateRecordFailure('Private record no longer matches expected bytes');
+    }
+  }
+
+  private async withWriter(operation: () => Promise<void>): Promise<void> {
+    try {
+      const parent: fs.Stat = await fs.lstat(this.directory);
+      if (!parent.isDirectory()) throw new PrivateRecordFailure('Private record directory unavailable');
+      const lock: fs.File = await fs.open(this.path + '.lock',
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
+      try {
+        if (!(await fs.stat(lock.fd)).isFile()) throw new PrivateRecordFailure('Invalid private record lock');
+        lock.tryLock(true);
+        await operation();
       } finally {
-        // Closing releases the kernel flock, including on a failed write.
+        // Closing releases the kernel flock, including on failure.
         await fs.close(lock);
       }
     } catch (_) {
-      throw new PrivateRecordFailure('Cannot publish private record; save not confirmed');
+      throw new PrivateRecordFailure('Private record writer operation failed');
+    }
+  }
+
+  private async syncDirectory(): Promise<void> {
+    try {
+      const directory: fs.File = await fs.open(this.directory,
+        fs.OpenMode.READ_ONLY | fs.OpenMode.DIR | fs.OpenMode.NOFOLLOW);
+      try {
+        await fs.fsync(directory.fd);
+      } finally {
+        await fs.close(directory);
+      }
+    } catch (_) {
+      throw new PrivateRecordFailure('Private record directory sync not confirmed');
     }
   }
 }

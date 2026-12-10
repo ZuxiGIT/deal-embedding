@@ -40,6 +40,7 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
   const handles = new Map();
   const events = [];
   const listing = {};
+  const faults = {};
   t.after(() => {
     try {
       assert.equal(handles.size, 0, 'all open descriptors must close');
@@ -79,8 +80,8 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
       }
     },
     async open(file, mode) {
-      const kind = file === directory ? 'directory' : file === destination ? 'read' :
-        file === destination + '.lock' ? 'lock' : 'write';
+      const kind = file === directory ? 'directory' : file.endsWith('.record') ? 'read' :
+        file.endsWith('.lock') ? 'lock' : 'write';
       const fd = fs.openSync(file, mode, 0o600);
       handles.set(fd, kind);
       return {
@@ -107,6 +108,7 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
     },
     async fsync(fd) {
       events.push('sync');
+      if (handles.get(fd) === 'directory' && faults.directorySync) throw Error('Directory sync failed');
       fs.fsyncSync(fd);
     },
     async close(file) {
@@ -123,8 +125,14 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
       events.push('rename');
       fs.renameSync(from, to);
     },
+    async unlink(file) {
+      events.push('unlink');
+      if (faults.unlink) throw Error('Unlink failed');
+      fs.unlinkSync(file);
+    },
     async rmdir(file) {
       events.push('cleanup');
+      if (faults.cleanup) throw Error('Staging cleanup failed');
       fs.rmSync(file, { recursive: true });
     },
   };
@@ -150,10 +158,11 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
   const recordModule = loadFile(path.join(ets, 'SavedRecord.ets'), platform, cache);
   const workspaceModule = loadFile(path.join(ets, 'SavedWorkspace.ets'), platform, cache);
   const privateModule = loadFile(path.join(ets, 'PrivateWorkspaceFile.ets'), platform, cache);
+  const registryModule = loadFile(path.join(ets, 'PrivateWorkspaceRegistry.ets'), platform, cache);
   const recordCodec = new recordModule.SavedRecordCodec(65536);
   const codec = new workspaceModule.SavedWorkspaceCodec(maximumUnits, recordCodec);
   return {
-    directory, destination, events, listing, recordCodec, codec, modules: {
+    directory, destination, events, listing, faults, recordCodec, codec, modules: {
       ...recordModule, ...workspaceModule, ...privateModule,
     },
     make(bound = maximumBytes, units = maximumUnits, name = 'example') {
@@ -161,6 +170,9 @@ function fixture(t, maximumBytes = 8192, maximumUnits = 65536) {
     },
     list(count = 20, bound = maximumBytes, units = maximumUnits, dir = directory) {
       return privateModule.PrivateWorkspaceFile.listLocations(dir, count, bound, units, recordCodec);
+    },
+    open(count = 20, bound = maximumBytes, units = maximumUnits) {
+      return registryModule.PrivateWorkspaceRegistry.open(directory, count, bound, units, recordCodec);
     },
     file(name) {
       return path.join(directory, 'deal-embedding-' + name + '.record');
@@ -531,4 +543,205 @@ test('a listed record disappearing before read is not an empty inventory', async
   await assert.rejects(f.list(), storedFailure);
   delete f.listing.afterList;
   assert.deepEqual(await f.list(), []);
+});
+
+test('registry builds the exact sorted controller inventory without admitting incompatible records', async t => {
+  const f = fixture(t);
+  assert.deepEqual((await f.open()).saved, []);
+  const original = makeWorkspace(f, { id: 'stored-id', title: 'A generated source' });
+  await f.make().create(original);
+  const historical = JSON.parse(f.codec.encodeHistorical(makeWorkspace(f, {
+    id: 'id/independent-of-locator', title: 'B historical', origin: 'SAVED_SOURCE', target: null,
+  })));
+  delete historical.record;
+  historical.checkpoint = 42; // source/metadata are still readable
+  fs.writeFileSync(f.file('safe-locator'), JSON.stringify(historical));
+  const catalogue = makeWorkspace(f, { id: 'catalogue-id', title: 'C catalogue', origin: 'CATALOGUE' });
+  await f.make(8192, 65536, 'catalogue').create(catalogue);
+
+  const { registry, saved } = await f.open(3);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [
+    { experience: { id: original.id, title: original.title, origin: 'generated', attempts: original.attempts },
+      source: { deal: original.source.deal, dealui: original.source.ui } },
+    { experience: { id: historical.id, title: historical.title, origin: 'supplied', attempts: historical.attempts },
+      source: { deal: historical.source.deal, dealui: historical.source.ui } },
+    { experience: { id: catalogue.id, title: catalogue.title, origin: 'catalogue', attempts: catalogue.attempts },
+      source: { deal: catalogue.source.deal, dealui: catalogue.source.ui } },
+  ]);
+  assert.deepEqual(await registry.read(original.id), original);
+  await assert.rejects(registry.read(historical.id), e => e.code === 'INCOMPATIBLE_SOURCE');
+  await assert.rejects(registry.read('safe-locator'), storedFailure);
+  await registry.forget(historical.id);
+  assert.equal(fs.existsSync(f.file('safe-locator')), false);
+  assert.equal(fs.existsSync(f.file('safe-locator') + '.lock'), true);
+  assert.deepEqual((await f.open()).saved.map(item => item.experience.id), [original.id, catalogue.id]);
+});
+
+test('registry rejects incomplete bootstrap; duplicate IDs and unreadable source preserve the records', async t => {
+  const f = fixture(t);
+  const original = makeWorkspace(f);
+  await f.make().create(original);
+  await f.make(8192, 65536, 'duplicate').create(original);
+  await assert.rejects(f.open(), storedFailure);
+  await assert.rejects(f.open(1), storedFailure);
+  const invalid = JSON.parse(f.codec.encode(makeWorkspace(f, { id: 'unreadable' })));
+  delete invalid.source.ui;
+  const bytes = JSON.stringify(invalid);
+  fs.writeFileSync(f.file('duplicate'), bytes);
+  await assert.rejects(f.open(), e => e.code === 'INCOMPATIBLE_SOURCE');
+  assert.equal(fs.readFileSync(f.file('duplicate'), 'utf8'), bytes);
+  assert.deepEqual((await f.make().read()).workspace, original);
+});
+
+test('supplied first persist and checkpoint writes serialize with forget; nothing writes afterward', async t => {
+  const f = fixture(t);
+  const { registry } = await f.open(1);
+  const record = savedRecord(f.modules, false);
+  const invalid = makeWorkspace(f, { origin: 'SAVED_SOURCE', target: null, record });
+  await assert.rejects(registry.create('example', invalid), e => e.code === 'INCOMPATIBLE_SOURCE');
+  assert.equal(fs.existsSync(f.destination), false);
+  const supplied = makeWorkspace(f, { origin: 'SAVED_SOURCE', target: 'chat', record, checkpoint: null });
+  const create = registry.create('example', supplied);
+  const first = registry.checkpoint(supplied.id, 'first');
+  const second = registry.checkpoint(supplied.id, 'final\r\n\ud800');
+  await Promise.all([create, first, second]);
+  await assert.rejects(registry.create('other', makeWorkspace(f, { id: 'another-id' })), storedFailure);
+  const reopened = await f.open(1);
+  assert.equal(reopened.saved[0].experience.origin, 'supplied');
+  const restored = await reopened.registry.read(supplied.id);
+  assert.deepEqual(withoutCheckpoint(restored), withoutCheckpoint(supplied));
+  assert.equal(restored.checkpoint, 'final\r\n\ud800');
+
+  f.events.length = 0;
+  const queued = registry.checkpoint(supplied.id, 'flush before close');
+  const forgotten = registry.forget(supplied.id);
+  const late = assert.rejects(registry.checkpoint(supplied.id, 'late'), storedFailure);
+  const recreate = assert.rejects(registry.create('other', supplied), storedFailure);
+  await Promise.all([queued, forgotten, late, recreate]);
+  assert.equal(f.events.filter(event => event === 'write').length, 1);
+  assert.ok(f.events.indexOf('rename') < f.events.indexOf('unlink'));
+  assert.deepEqual(f.events.slice(f.events.indexOf('unlink')), ['unlink', 'sync', 'close-directory', 'close-lock']);
+  assert.deepEqual((await f.open()).saved, []);
+});
+
+test('registry does not adopt a newer cooperating write as its checkpoint or forget precondition', async t => {
+  const f = fixture(t);
+  await f.make().create(makeWorkspace(f));
+  const { registry } = await f.open();
+  const writer = f.make();
+  const read = await writer.read();
+  await writer.checkpoint(read.bytes, 'other writer');
+  const newer = fs.readFileSync(f.destination);
+  await assert.rejects(registry.read(read.workspace.id), storedFailure);
+  await assert.rejects(registry.checkpoint(read.workspace.id, 'old writer'), storedFailure);
+  await assert.rejects(registry.forget(read.workspace.id), storedFailure);
+  assert.ok(!f.events.includes('unlink'));
+  assert.deepEqual(fs.readFileSync(f.destination), newer);
+});
+
+test('unlink or directory-sync failure never confirms forget; absence after a failure is not success', async t => {
+  const f = fixture(t);
+  await f.make().create(makeWorkspace(f));
+  const { registry, saved } = await f.open();
+  const id = saved[0].experience.id;
+  const bytes = fs.readFileSync(f.destination);
+  f.faults.unlink = true;
+  await assert.rejects(registry.forget(id), storedFailure);
+  assert.deepEqual(fs.readFileSync(f.destination), bytes);
+  f.faults.unlink = false;
+  f.faults.directorySync = true;
+  await assert.rejects(registry.forget(id), e => storedFailure(e) && e.unconfirmedMutation);
+  assert.equal(fs.existsSync(f.destination), false);
+  f.faults.directorySync = false;
+  const events = f.events.slice();
+  await assert.rejects(registry.forget(id), storedFailure);
+  await assert.rejects(registry.checkpoint(id, 'cannot recreate missing record'), storedFailure);
+  await assert.rejects(registry.create('other', makeWorkspace(f, { id: 'different' })), storedFailure);
+  assert.deepEqual(f.events, events);
+  assert.equal(fs.existsSync(f.destination), false);
+  // A new owner enumerates what is actually present; it does not report the
+  // previous failed deletion as successful.
+  assert.deepEqual((await f.open()).saved, []);
+});
+
+for (const fault of ['directorySync', 'cleanup']) {
+  test(`unconfirmed first persist after ${fault} blocks queued duplicate and capacity writes until reopen`, async t => {
+    const f = fixture(t);
+    const { registry } = await f.open(2);
+    const retained = makeWorkspace(f, { id: 'retained', checkpoint: 'previous' });
+    await registry.create('retained', retained);
+    const previous = fs.readFileSync(f.file('retained'));
+    const candidate = makeWorkspace(f, { id: 'issued', origin: 'SAVED_SOURCE', record: savedRecord(f.modules, false) });
+    const next = makeWorkspace(f, { id: 'next' });
+    const blocked = e => storedFailure(e) && /must be reopened/.test(e.message);
+    f.events.length = 0;
+    f.faults[fault] = true;
+    const failure = assert.rejects(registry.create('example', candidate),
+      e => storedFailure(e) && e.unconfirmedMutation);
+    const duplicate = assert.rejects(registry.create('alternate', candidate), blocked);
+    const excess = assert.rejects(registry.create('next', next), blocked);
+    const write = assert.rejects(registry.checkpoint(retained.id, 'unchanged'), blocked);
+    await Promise.all([failure, duplicate, excess, write]);
+    assert.equal(f.events.filter(event => event === 'rename').length, 1);
+    assert.deepEqual(fs.readFileSync(f.file('retained')), previous);
+    const published = fs.readFileSync(f.destination);
+    assert.equal(published.toString(), f.codec.encode(candidate));
+    assert.equal(fs.existsSync(f.file('alternate')), false);
+    assert.equal(fs.existsSync(f.file('next')), false);
+    f.faults[fault] = false;
+    const events = f.events.slice();
+    await assert.rejects(registry.read(retained.id), blocked);
+    await assert.rejects(registry.forget(retained.id), blocked);
+    assert.deepEqual(f.events, events);
+
+    const reopened = await f.open(2);
+    assert.deepEqual(reopened.saved.map(item => item.experience.id).sort(), ['issued', 'retained']);
+    assert.deepEqual(await reopened.registry.read(candidate.id), candidate);
+    await assert.rejects(reopened.registry.create('alternate', candidate), storedFailure);
+    await assert.rejects(reopened.registry.create('next', next), storedFailure);
+    assert.deepEqual(fs.readFileSync(f.destination), published);
+    assert.deepEqual(fs.readFileSync(f.file('retained')), previous);
+    await reopened.registry.forget(retained.id);
+    await reopened.registry.create('next', next);
+    assert.deepEqual((await f.open(2)).saved.map(item => item.experience.id).sort(), ['issued', 'next']);
+    assert.deepEqual(fs.readFileSync(f.destination), published);
+  });
+}
+
+test('unconfirmed checkpoint does not let a queued forget act on stale bytes', async t => {
+  const f = fixture(t);
+  const { registry } = await f.open();
+  const stored = makeWorkspace(f);
+  await registry.create('example', stored);
+  f.events.length = 0;
+  f.faults.directorySync = true;
+  const checkpoint = assert.rejects(registry.checkpoint(stored.id, 'new checkpoint'),
+    e => storedFailure(e) && e.unconfirmedMutation);
+  const forget = assert.rejects(registry.forget(stored.id),
+    e => storedFailure(e) && /must be reopened/.test(e.message));
+  await Promise.all([checkpoint, forget]);
+  assert.ok(!f.events.includes('unlink'));
+  const current = fs.readFileSync(f.destination);
+  f.faults.directorySync = false;
+  const reopened = await f.open();
+  assert.equal((await reopened.registry.read(stored.id)).checkpoint, 'new checkpoint');
+  assert.deepEqual(fs.readFileSync(f.destination), current);
+});
+
+test('definitive create refusal does not close the registry or consume a slot', async t => {
+  const f = fixture(t, 8192);
+  const { registry } = await f.open(2);
+  const retained = makeWorkspace(f);
+  await registry.create('example', retained);
+  const original = fs.readFileSync(f.destination);
+  const next = makeWorkspace(f, { id: 'next' });
+  const oversized = makeWorkspace(f, { id: 'oversized', checkpoint: 'x'.repeat(8192) });
+  const duplicateLocator = assert.rejects(registry.create('example', next),
+    e => storedFailure(e) && !e.unconfirmedMutation);
+  const sizeFailure = assert.rejects(registry.create('oversized', oversized),
+    e => storedFailure(e) && !e.unconfirmedMutation);
+  await Promise.all([duplicateLocator, sizeFailure, registry.create('next', next)]);
+  assert.deepEqual(fs.readFileSync(f.destination), original);
+  assert.equal(fs.existsSync(f.file('oversized')), false);
+  assert.deepEqual(await registry.read(next.id), next);
 });
