@@ -264,6 +264,10 @@ function compileChecked(deal: string, dealui: string, inputsJson: string): strin
   const issuedPack = UiParser.parsePack(APP_FILE + '.pack', pack);
   const payloadFailure = unconsumedPayload(generated.checked, issuedPack);
   if (payloadFailure !== null) return refusal('payload-unconsumed', payloadFailure);
+  // Match Android's Session host support check, not a compiler diagnostic.
+  if (generated.checked.effectPolicies.size !== 0 || generated.checked.effectFailures.size !== 0) {
+    return refusal('unsupported-effect-handlers', 'This session host does not yet support effect policies or failure mappers');
+  }
   masked.set(APP_MODULE, (masked.get(APP_MODULE) as string) + generated.augmentation);
   masked.set(ENTRY_MODULE, generated.source);
   files.set(ENTRY_MODULE, ENTRY_FILE);

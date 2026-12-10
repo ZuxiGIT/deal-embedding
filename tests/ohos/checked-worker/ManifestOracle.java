@@ -66,6 +66,9 @@ public class ManifestOracle {
         String submitted = UiSourceGenerator.compilerSource(deal);
         var generated = UiSourceGenerator.generate(view, Files.readString(view), app, deal,
                 Map.of("./platform.dealui-pack", pack), framework, externals);
+        Files.writeString(project.resolve("effect-handlers.json"), "{\"policies\":"
+                + generated.checked().effectPolicies().size() + ",\"failures\":"
+                + generated.checked().effectFailures().size() + "}");
         // Invoke the actual embedding validation on the lowered JVM graph.
         try {
             PayloadConsumption.verify(generated.checked(), pack);

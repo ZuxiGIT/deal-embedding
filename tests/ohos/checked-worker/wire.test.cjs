@@ -131,7 +131,8 @@ function jvmFacts(t, input, view, payloadOnly = false) {
   const digest = JSON.parse(read(path.join(project, 'bridge-digest.json')));
   assert.match(digest, /^[0-9a-f]{64}$/);
   assert.equal(loadArtifacts(artifacts).entry.bridgeSchemaDigest.$f(), digest);
-  return { compilerFacts: JSON.parse(read(path.join(project, 'compiler-facts.json'))), digest };
+  return { compilerFacts: JSON.parse(read(path.join(project, 'compiler-facts.json'))), digest,
+    effectHandlers: JSON.parse(read(path.join(project, 'effect-handlers.json'))) };
 }
 
 function compareJvm(t, input, view, reply, entry) {
@@ -357,6 +358,63 @@ test('payload refusal avoids spelling lossy pack types while matching the JVM de
     refused(reply, /PAYLOAD_UNCONSUMED NumberField\.onChange/, 'payload-unconsumed');
     assert.equal(reply.detail, expected.replace(jvmGuidance, 'This event supplies a payload of the declared event type;')
       .slice(0, 512), annotation);
+  }
+});
+
+test('checked worker refuses recognized effect policies and failure mappers before project compilation', t => {
+  // Adapt UiJsEffectPolicyTest and UiJsFailureActionTest from the frozen JVM
+  // reference: their no-payload Button contract avoids the separate payload gate.
+  const policy = `export class State {n: number;}
+export class Go {operation: string; key: string; delay: number; mode: string;}
+export class Done {}
+export class EffectCommand {operation: string; key: string; delayMillis: number; cancellationMode: string;}
+export function initialState(): State {return {n: 0};}
+// @ui-update
+export function go(state: State, action: Go): State {return {n: state.n + 1};}
+// @ui-effect
+export async function work(state: State, action: Go): Promise<Done> {return {};}
+// @ui-effect-policy
+export function policy(state: State, action: Go): EffectCommand {return {operation: action.operation, key: action.key, delayMillis: action.delay, cancellationMode: action.mode};}
+// @ui-update
+export function done(state: State, action: Done): State {return {n: 10};}
+`;
+  const failure = `export class State {n: number;}
+export class Go {}
+export class Done {}
+export class Failed {message: string;}
+export function initialState(): State {return {n: 0};}
+// @ui-update
+export function go(state: State, action: Go): State {return {n: 1};}
+// @ui-effect
+export async function work(state: State, action: Go): Promise<Done> {throw {name: "Failure", message: "injected"};}
+// @ui-effect-failure
+export function failure(state: State, action: Go, message: string): Failed {return {message: message};}
+// @ui-update
+export function done(state: State, action: Done): State {return {n: 10};}
+// @ui-update
+export function failed(state: State, action: Failed): State {return {n: 99};}
+`;
+  const customPack = 'export class Props {click: Action;}export component Button(props: Props): View {event click;}';
+  const viewFor = fields => 'import * as app from "./app";import * as ui from "./platform.dealui-pack";\n// @ui-root\nexport view Root(state: app.State): View {ui.Button(click: action app.Go {' + fields + '})}';
+  const fields = 'operation: "start", key: "x", delay: 0, mode: "replace"';
+  const fixtures = [
+    ['policy', policy, viewFor(fields), {policies:1, failures:0}],
+    ['failure without command', failure, viewFor(''), {policies:0, failures:1}],
+    ['failure with command', failure + 'export class EffectCommand {operation: string; key: string; delayMillis: number; cancellationMode: string;}\n', viewFor(''), {policies:0, failures:1}],
+  ];
+  for (const [name, source, view, counts] of fixtures) {
+    const input = frozenInputs(source);
+    input.pack = customPack;
+    const expected = jvmFacts(t, input, view);
+    assert.deepEqual(expected.effectHandlers, counts, name);
+    const reply = run(input, view);
+    if (name === 'failure without command') {
+      // Pinned native generator requires EffectCommand even for a lone failure
+      // mapper, unlike the JVM. Preserve the original earlier UI refusal.
+      refused(reply, /EffectCommand must be declared by the application/, 'ui-diagnostic-v3-unavailable');
+    } else {
+      refused(reply, /^This session host does not yet support effect policies or failure mappers$/, 'unsupported-effect-handlers');
+    }
   }
 });
 
