@@ -120,6 +120,9 @@ function makeHost() {
         if (specifier === './GenerationTransport') return { GenerationHandler: class {} };
         if (specifier === './EmbeddingHost') return load('embedding/src/main/ets/EmbeddingHost.ets');
         if (specifier === './CheckedWorkerInputs') return load('checked-worker/CheckedWorkerInputs.ets');
+        if (specifier === './CheckedCandidateStage') return load('checked-worker/CheckedCandidateStage.ets');
+        // This lane does not create an execution owner; its full lifecycle is exercised by worker-entry.test.cjs.
+        if (specifier === './CheckedExecutionOwner') return {};
         if (specifier === './PayloadConsumption') return load('checked-worker/PayloadConsumption.ets');
         const prefix = './deal-compiler/';
         assert.ok(specifier.startsWith(prefix), specifier);

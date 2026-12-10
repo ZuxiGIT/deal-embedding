@@ -29,6 +29,22 @@ For `node --test tests/ohos/checked-worker/wire.test.cjs`, use the exact committ
 
 `tests/ohos/checked-worker/pool.test.cjs` uses the same exact snapshots and generated header to load the real `CheckedEmbeddingHost` and `CompileWorkerWire` pool code with native/ArkWeb modules doubled. Its external worker fixture runs the genuine `compileCheckedWorkerRequest` for each dispatched job, then settles the reply through `onCompileReply`. It verifies the pool's existing request ids, round-robin queue, timeout/staleness wiring is retained, the numeric fixture and an ordinary `./ui/values` framework import produce real compiler artifacts, and no checked request ever reaches `storeCompiled`. Scheduling checks use a bounded synthetic refusal; they are not additional compiler evidence.
 
+## Private supplied-source request
+
+`CheckedEmbeddingHost.configureSuppliedChecking(target, projections, assets, attach, detach)` is a candidate-only ArkTS configuration method; it is not exported from the HAR package entry. Set it once using an explicit trusted `screen`, `chat`, or `card` target and the exact packaged renderer projections and `CHECKING_ASSETS` text. The host copies both maps. The consumer configures MULTIPLE renderer mode before creating Web components. `attach(owner)` schedules a dedicated checking `ExecutionWeb` for the supplied owner; `detach(owner)` requests removal of that same component (not a live owner). The component must relay the actual renderer exit and disposal callbacks to that owner. Neither callback is itself evidence of cleanup. The request leaves the callback's UI task after observing renderer exit, before requesting removal, and again after observed disposal, before returning cleanup or allowing a new checking owner.
+
+After the existing pool is started, the native adapter takes one request from `beginSuppliedCheck()` for each supplied-source `createOhosChecking.check` invocation. The host allows one such request at a time:
+
+| Request method | Return |
+| --- | --- |
+| `compile(deal, dealui)` | `Promise<string>` — JSON `CheckerReply`, including manifest on compile success. Empty provider registry only. No compiler artifacts in this reply. |
+| `step(candidateId, operation, index, payload)` | `Promise<string>` — JSON checking report. Attaches the owner lazily at the first `start`. |
+| `finish(candidateId)` | `Promise<null>` — wait for renderer exit, request component removal, then await observed component disposal. Leaves staging private to the request. |
+| `discard(candidateId)` | `Promise<null>` — drop staging and await the same cleanup if an owner was attached. No owner is needed for a manifest rejection before `start`. |
+| `dispose()` | `Promise<void>` — mandatory terminal/finally action on success, rejection, cancellation and transport retirement. Drops all request staging, prevents late results and shares any pending renderer cleanup. |
+
+Bind the callbacks to that request (not a cross-request table keyed only by candidate ID). Validate `composition === ''`, `fresh === false`, and `restored === ''` at the JS binding; decode `compile` and `step` JSON once before returning plain records to `createOhosChecking`. Preserve `CheckedHostFailure.code`, `.message` and available `.evidence`; combine the primary and cleanup outcomes if both fail. If cleanup cannot be confirmed the host refuses new checking requests. Disposal cancels a queued compile locally; a dispatched compile retains its existing slot and timeout but its late response cannot stage or settle another request. There is no `prepare` lookup, admission issuance, production export, JSVM routing, or new public load path in this slice. The existing private `embedding/checked-compiler` diagnostics route is unchanged.
+
 ## Consumer Stage worker entry and isolated consumer
 
 `compiler-worker.ets` is the maintained consumer-owned Stage worker entry. An application copies this file to its own Stage module path (for example `entry/src/main/ets/workers/compiler-worker.ets`); it is not part of the HAR and `prepare.py` never stages it. It receives the historical `{reqId, deal, dealui, assets}` object. With no `checked` field it calls `compileCandidateWire` unchanged. With `checked: true` it calls only `compileCheckedWorkerRequest` and forwards its `resultJson`; it never falls back to the legacy lane, and it refuses any other `checked` value. It returns `{reqId, resultJson, workStartNs, workEndNs, workMs}` or `{reqId, error, ...timings}` and leaves correlation, queueing, timeout and delivery to the host.

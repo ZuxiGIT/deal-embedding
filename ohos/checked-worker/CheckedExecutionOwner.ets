@@ -214,10 +214,12 @@ export class CheckedExecutionOwner extends RestrictedOwner {
   // request alone is never cleanup evidence. Then remove the component and
   // await waitDisposed(), even if retirement rejected. A failed lane must not
   // schedule another checking owner.
-  retire(candidateId: string): Promise<void> {
+  retire(candidateId: string, abandonPending: boolean = false): Promise<void> {
     if (candidateId !== this.candidateId || this.settling) return Promise.reject(new Error('Unissued checking retirement'));
     this.settling = true;
-    if (this.pending !== null && this.failure === '') this.failure = 'Checking retired with a pending step';
+    // Request disposal may deliberately cancel an in-flight step. The step
+    // still rejects, and the same exit/disposal evidence is required.
+    if (!abandonPending && this.pending !== null && this.failure === '') this.failure = 'Checking retired with a pending step';
     return new Promise<void>((resolve, reject) => {
       this.exitWait = resolve;
       this.exitReject = reject;

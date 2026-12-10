@@ -30,6 +30,18 @@ interface CompileAssets {
   hostDecls: Record<string, string>;
 }
 
+interface LocalCheckedSettlement {
+  resolve: (resultJson: string) => void;
+  reject: (error: Error) => void;
+}
+
+// Internal handle used by the candidate-only host. Both local and mechanism
+// requests use the same pool; a local settlement never goes to the native pump.
+export interface CheckedCompileJob {
+  result: Promise<string>;
+  cancel: () => void;
+}
+
 class PendingCompile {
   opId: number;
   deal: string;
@@ -41,9 +53,12 @@ class PendingCompile {
   startMs: number = 0;
   worker: number = -1;
   timer: number = -1;
+  localChecked: LocalCheckedSettlement | undefined;
+  cancelled: boolean = false;
 
   constructor(opId: number, deal: string, dealui: string, generationId: string,
-              compileOnly: boolean = false, assetsJson: string = '') {
+              compileOnly: boolean, assetsJson: string, localChecked: LocalCheckedSettlement | undefined) {
+    this.localChecked = localChecked;
     this.opId = opId;
     this.deal = deal;
     this.dealui = dealui;
@@ -232,12 +247,46 @@ export class EmbeddingHost {
   // immutable assets document and never reaches storeCompiled/finishChecker.
   protected enqueueCompile(opId: number, deal: string, dealui: string, generationId: string,
                            assetsJson: string, compileOnly: boolean): void {
+    this.queueCompile(new PendingCompile(opId, deal, dealui, generationId, compileOnly, assetsJson, undefined));
+  }
+
+  protected enqueueLocalCheckedCompile(deal: string, dealui: string, assetsJson: string): CheckedCompileJob {
+    let reqId: string = '';
+    const result = new Promise<string>((resolve, reject) => {
+      reqId = this.queueCompile(new PendingCompile(0, deal, dealui, '', true, assetsJson,
+        { resolve: resolve, reject: reject }));
+    });
+    return { result: result, cancel: () => { this.cancelLocalCheckedCompile(reqId); } };
+  }
+
+  private queueCompile(pending: PendingCompile): string {
     const reqId = 'c' + (++this.compileSeq).toString();
-    const pending = new PendingCompile(opId, deal, dealui, generationId, compileOnly, assetsJson);
     this.compilePending.set(reqId, pending);
     this.compileQueue.push(reqId);
     pending.timer = setTimeout(() => { this.compileTimeout(reqId); }, EmbeddingHost.COMPILE_TIMEOUT_MS);
     this.dispatchCompiles();
+    return reqId;
+  }
+
+  private cancelLocalCheckedCompile(reqId: string): void {
+    const pending = this.compilePending.get(reqId);
+    if (pending === undefined || pending.cancelled) return;
+    const local = pending.localChecked;
+    if (local === undefined) return;
+    pending.cancelled = true;
+    pending.localChecked = undefined;
+    pending.deal = '';
+    pending.dealui = '';
+    pending.assetsJson = '';
+    // Worker cancellation isn't available per message. A running job keeps its
+    // slot and deadline, but has no receiver; a still-queued job can be removed.
+    if (pending.worker < 0) {
+      const slot = this.compileQueue.indexOf(reqId);
+      if (slot >= 0) this.compileQueue.splice(slot, 1);
+      this.compilePending.delete(reqId);
+      clearTimeout(pending.timer);
+    }
+    local.reject(new Error('Checked compile cancelled'));
   }
 
   private dispatchCompiles(): void {
@@ -302,7 +351,10 @@ export class EmbeddingHost {
     }
     console.info('DEAL_COMPILE_FAILED ' + JSON.stringify({ requestId: reqId,
       generationId: pending.generationId, message: message.slice(0, 600) }));
-    this.reply(pending.opId, false, null, 'GENERATION_FAILED', message.slice(0, 600));
+    if (pending.cancelled) return;
+    const local = pending.localChecked;
+    if (local !== undefined) local.reject(new Error(message));
+    else this.reply(pending.opId, false, null, 'GENERATION_FAILED', message.slice(0, 600));
   }
 
   private replaceCompileWorker(idx: number): void {
@@ -347,11 +399,23 @@ export class EmbeddingHost {
     const workMs = hasInterval ? Math.round((workEndNs - workStartNs) / 1000000)
       : Number.isFinite(reportedMs) ? reportedMs : Date.now() - pending.startMs;
     const queueMs = pending.startMs - pending.queuedAt;
-    this.operationTimings.set(pending.opId, new OperationTiming('compile', workMs, queueMs, pending.worker + 1));
+    if (pending.localChecked === undefined && !pending.cancelled) {
+      this.operationTimings.set(pending.opId, new OperationTiming('compile', workMs, queueMs, pending.worker + 1));
+    }
     console.info('DEAL_COMPILE_END ' + JSON.stringify({ requestId: reqId,
       generationId: pending.generationId, worker: pending.worker + 1, workMs: workMs, queueMs: queueMs,
       workStartNs: hasInterval ? workStartNs : null, workEndNs: hasInterval ? workEndNs : null }));
     this.dispatchCompiles();
+    if (pending.cancelled) return;
+    const local = pending.localChecked;
+    if (local !== undefined) {
+      const raw = msg['resultJson'];
+      const failure = msg['error'];
+      if (failure !== undefined) local.reject(new Error(String(failure)));
+      else if (typeof raw !== 'string') local.reject(new Error('Compile worker malformed reply'));
+      else local.resolve(raw); // CheckedCandidateStage validates the raw bounded result.
+      return;
+    }
     const error = msg['error'];
     if (error !== undefined) {
       console.info('DEAL_COMPILE worker failed: ' + error);

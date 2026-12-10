@@ -139,7 +139,7 @@ function send(port, request) {
 // the real worker entry share one fake @ohos.worker module. The host dispatches
 // to the entry through ThreadWorker.postMessage; the entry replies through
 // workerPort.postMessage, which settles the host's onCompileReply.
-function makeHost(embeddingModule) {
+function makeHost(embeddingModule, defer = false) {
   const native = {
     mechanisms: [], stored: [],
     registerGeneration: () => true,
@@ -155,8 +155,8 @@ function makeHost(embeddingModule) {
     getCompiled: () => ''
   };
   const clock = { value: 1000 };
-  const timers = [], cleared = [];
   const workers = [];
+  const deferred = [];
   const entry = loadWorkerEntry(embeddingModule);
   const port = entry.port;
   class FakeWorker {
@@ -180,46 +180,73 @@ function makeHost(embeddingModule) {
     const worker = workers.find(item => item.jobs.some(job => job.reqId === reply.reqId)
       && typeof item.onmessage === 'function');
     assert.ok(worker, 'no worker waiting for reply ' + reply.reqId);
-    worker.onmessage({ data: text });
+    if (defer) deferred.push(() => worker.onmessage({ data: text }));
+    else worker.onmessage({ data: text });
   };
   const platform = { default: { ThreadWorker: FakeWorker, workerPort: port }, ThreadWorker: FakeWorker };
   const modules = new Map();
+  const deadlines = new Map();
+  let deadline = 0;
+  let bind;
+  class Port {
+    onMessageEvent(handler) { this.onmessage = event => handler(event.data); }
+    postMessageEvent(raw) { this.postMessage(raw); }
+    postMessage(raw) { queueMicrotask(() => this.peer.onmessage?.({data: raw})); }
+    close() {}
+  }
+  class ResourceResponse {
+    setResponseData(data) { this.data = data; }
+    setResponseCode(code) { this.code = code; }
+    setReasonMessage() {} setResponseMimeType() {} setResponseEncoding() {} setResponseHeader() {} setResponseIsReady() {}
+  }
+  const webview = { RenderProcessMode: {MULTIPLE: 1}, WebviewController: class {
+    static getRenderProcessMode() { return 1; }
+    createWebMessagePorts() { const a = new Port(), b = new Port(); a.peer = b; b.peer = a; return [a,b]; }
+    postMessage(raw, ports, origin) { bind({data: raw, ports, origin, isTrusted: true, source: null}); }
+    terminateRenderProcess() { return true; }
+  }};
   function load(relative) {
     const file = path.join(root, 'ohos', relative);
     if (modules.has(file)) return modules.get(file).exports;
     const module = { exports: {} };
     modules.set(file, module);
-    vm.compileFunction(transpileSource(read(file), file),
-      ['require', 'module', 'exports', 'Date', 'setTimeout', 'clearTimeout', 'console'])(
+    let source = read(file);
+    if (relative.endsWith('/ExecutionWeb.ets')) source = source.split('\n@Component\n')[0];
+    vm.compileFunction(transpileSource(source, file),
+      ['require', 'module', 'exports', 'Date', 'setTimeout', 'clearTimeout', 'console',
+        'WebResourceResponse', 'RenderExitReason'])(
       specifier => {
         if (specifier === 'libjsvmhost.so') return { default: native };
         if (specifier === '@ohos.util') {
-          return { default: { generateRandomUUID: () => 'test-uuid', TextEncoder: class {} } };
+          return { default: { generateRandomUUID: () => 'test-uuid', TextEncoder: class {
+            encodeInto(text) { return new TextEncoder().encode(text); }
+          } } };
         }
         if (specifier === '@ohos.worker') return platform;
-        if (specifier === './ExecutionWeb') return { NativeOwner: class {} };
-        if (specifier === './Protocol') {
-          return { RESOURCE_NAMES: ['bootstrap.html', 'protocol.js', 'session.js', 'adapter.js'],
-            capabilityEndpoints: () => [], Snapshots: class {} };
-        }
+        if (specifier === '@ohos.web.webview') return { default: webview };
+        if (specifier === './ExecutionWeb') return load('embedding/src/main/ets/ExecutionWeb.ets');
+        if (specifier === './Protocol') return load('embedding/src/main/ets/Protocol.ts');
         if (specifier === './OhosEmbedding') return { Delivery: class {} };
         if (specifier === './CompileWorkerWire') return load('embedding/src/main/ets/CompileWorkerWire.ets');
         if (specifier === './GenerationTransport') return { GenerationHandler: class {} };
         if (specifier === './EmbeddingHost') return load('embedding/src/main/ets/EmbeddingHost.ets');
         if (specifier === './CheckedWorkerInputs') return load('checked-worker/CheckedWorkerInputs.ets');
+        if (specifier === './CheckedCandidateStage') return load('checked-worker/CheckedCandidateStage.ets');
+        if (specifier === './CheckedExecutionOwner') return load('checked-worker/CheckedExecutionOwner.ets');
         if (specifier === './PayloadConsumption') return load('checked-worker/PayloadConsumption.ets');
         if (specifier === 'embedding') return embeddingModule;
         const prefix = './deal-compiler/';
         assert.ok(specifier.startsWith(prefix), specifier);
         return require(path.join(deal, 'arkts/src', specifier.slice(prefix.length) + '.ets'));
       }, module, module.exports, { now: () => clock.value },
-      callback => { timers.push(callback); return timers.length; },
-      id => { cleared.push(id); }, { info() {}, error() {} });
+      (callback, delay) => { deadlines.set(++deadline, {callback, delay}); return deadline; },
+      id => { deadlines.delete(id); }, { info() {}, error() {} }, ResourceResponse, {ProcessWasKilled: 1});
     return module.exports;
   }
   const { CheckedEmbeddingHost } = load('checked-worker/CheckedEmbeddingHost.ets');
+  const { RESOURCE_NAMES, BOOTSTRAP, ORIGIN } = load('embedding/src/main/ets/Protocol.ts');
   const resources = new Map();
-  for (const name of ['bootstrap.html', 'protocol.js', 'session.js', 'adapter.js']) {
+  for (const name of RESOURCE_NAMES) {
     resources.set(name, new ArrayBuffer(1));
   }
   const host = new CheckedEmbeddingHost(resources, {}, 'checked-worker.ets');
@@ -228,7 +255,27 @@ function makeHost(embeddingModule) {
     host.handleOp(JSON.stringify({ id, module: 'embedding/checked-compiler', function: 'compile',
       args: [source, view], generationId }));
   }
-  return { host, native, workers, entry, submit };
+  function mount(owner) {
+    const window = { addEventListener(name, handler) { assert.equal(name, 'message'); bind = handler; } };
+    window.top = window;
+    const realm = vm.createContext({window, location: {href: BOOTSTRAP, origin: ORIGIN}, MessagePort: Port, TextEncoder});
+    const receive = name => {
+      const response = owner.route({getRequestUrl: () => ORIGIN + '/' + name, getRequestMethod: () => 'GET',
+        isMainFrame: () => name === 'bootstrap.html'});
+      assert.equal(response.code, 200);
+      return Buffer.from(response.data).toString('utf8');
+    };
+    owner.begin(BOOTSTRAP);
+    const html = receive('bootstrap.html');
+    for (const [, name] of html.matchAll(/src="\/([^\"]+)"/g)) vm.runInContext(receive(name), realm);
+    owner.end(BOOTSTRAP);
+  }
+  function elapse(delay) {
+    const matching = [...deadlines].filter(([, timer]) => timer.delay === delay);
+    assert.ok(matching.length > 0);
+    for (const [id, timer] of matching) if (deadlines.delete(id)) timer.callback();
+  }
+  return { host, native, workers, entry, submit, deferred, mount, elapse, deadlines };
 }
 
 test('real worker entry over the checked host pool returns genuine artifacts', () => {
@@ -278,6 +325,166 @@ test('real worker entry over the checked host pool returns genuine artifacts', (
   assert.equal(entry.nextState.$f(initial, entry.checkAction_0.$f()).value, 1);
   assert.equal(entry.bridgeSchemaDigest.$f(),
     'b0eaaa69f08be77410cc6ce40f3430c8daddbb76e6e2e997c322c6c85b922385');
+});
+
+function realCompiler() {
+  return {
+    compileCandidateWire: loadStaged('embedding/src/main/ets/CompileWorkerWire.ets').compileCandidateWire,
+    compileCheckedWorkerRequest: loadStaged('checked-worker/CheckedCompileWorkerWire.ets').compileCheckedWorkerRequest
+  };
+}
+
+function configure(host, attach, detach) {
+  const renderer = require('../../tools/fixtures/renderer-contract.js')('screen');
+  const projections = new Map([
+    ['prop-constraints.json', JSON.stringify(renderer.constraints)],
+    ['card-profile.json', JSON.stringify(renderer.card)],
+    ['prop-declarations.json', JSON.stringify(renderer.declarations)]
+  ]);
+  const assets = new Map([
+    ['bootstrap.html', 'tools/ohos/web/bootstrap.html'],
+    ['checkpoint.js', path.join(ui, 'runtime-js/checkpoint.js')],
+    ['checking-adapter.js', 'ohos/checked-worker/checking-adapter.js'],
+    ...['sandbox', 'persisted-copy', 'text-pattern', 'renderer-admission', 'checking-session'].map(name =>
+      [name + '.js', 'android/assets/embedding/bindings/' + name + '.js'])
+  ].map(([name, file]) => [name, read(path.resolve(root, file))]));
+  host.configureSuppliedChecking('screen', projections, assets, attach, detach);
+  projections.clear(); // The trusted inputs were frozen by configuration.
+  assets.clear();
+}
+
+function numberField(reportJson) {
+  const report = JSON.parse(reportJson);
+  assert.equal(report.ok, true, report.diagnostics);
+  assert.equal(report.providerCalls, 0);
+  assert.equal(report.handlers, 1);
+  const props = JSON.parse(report.tree).children.find(item => item.component === 'ui.NumberField').props;
+  return {value: props.find(prop => prop.name === 'value').numberValue,
+    slot: props.find(prop => prop.name === 'onChange').actionSlot};
+}
+
+test('supplied request joins the real Stage worker, staging and numeric execution; finish awaits both lifecycle events', async () => {
+  const { host, native, mount, deadlines, elapse } = makeHost(realCompiler());
+  let owner;
+  let detachCalls = 0;
+  configure(host, item => { owner = item; mount(item); }, item => { assert.equal(item, owner); detachCalls++; });
+  const request = host.beginSuppliedCheck();
+  const compiled = JSON.parse(await request.compile(app, dealui));
+  assert.deepEqual(Object.keys(compiled).sort(), ['accepted', 'candidateId', 'diagnostics', 'manifest']);
+  assert.equal(compiled.accepted, true);
+  assert.deepEqual(compiled.manifest.providers, []);
+  assert.equal(compiled.manifest.target, 'screen');
+  assert.equal(owner, undefined);
+  assert.equal(host.compileWorkers[0].jobs[0].checked, true);
+  const id = compiled.candidateId;
+  const first = numberField(await request.step(id, 'start', 0, 'null'));
+  assert.equal(first.value, 3);
+  for (let i = 0; i < 2; i++) assert.equal(numberField(await request.step(id, 'handler', 0, 'null')).value, 1);
+  assert.equal(numberField(await request.step(id, 'event', first.slot, '9')).value, 9);
+  let finished = false;
+  const finish = request.finish(id).then(result => { finished = true; return result; });
+  await Promise.resolve();
+  assert.equal(owner.terminationAccepted, true);
+  assert.equal(detachCalls, 0);
+  assert.equal(finished, false);
+  owner.exited(1);
+  await Promise.resolve();
+  assert.equal(detachCalls, 0, 'exit callback must leave its render task before detach');
+  elapse(0);
+  await Promise.resolve();
+  assert.equal(detachCalls, 1);
+  assert.equal(finished, false);
+  owner.disposed();
+  await Promise.resolve();
+  assert.equal(finished, false, 'disposal receipt does not authorize settlement within render task');
+  assert.throws(() => host.beginSuppliedCheck(), /already active/);
+  elapse(0);
+  assert.equal(await finish, null);
+  assert.deepEqual(native.stored, []);
+  assert.deepEqual(native.mechanisms, []);
+  assert.equal(deadlines.size, 0);
+  await request.dispose();
+  await host.beginSuppliedCheck().dispose();
+});
+
+test('disposing during compile drops the real late worker result; unstarted staging discards without mounting', async () => {
+  const { host, native, deferred, deadlines } = makeHost(realCompiler(), true);
+  let attached = 0;
+  configure(host, () => { attached++; }, () => {});
+  const old = host.beginSuppliedCheck();
+  const abandoned = assert.rejects(old.compile(app, dealui), {code: 'CANCELLED'});
+  await old.dispose();
+  await abandoned;
+  const next = host.beginSuppliedCheck();
+  const compilation = next.compile(app, dealui);
+  assert.equal(deferred.length, 2);
+  deferred.shift()(); // abandoned slot gets released; this result cannot stage or settle `next`.
+  assert.deepEqual(host.compileActive, ['', 'c2', '']);
+  deferred.shift()();
+  const {accepted, candidateId} = JSON.parse(await compilation);
+  assert.equal(accepted, true);
+  assert.equal(await next.discard(candidateId), null);
+  await next.dispose();
+  assert.equal(attached, 0);
+  assert.deepEqual(native.mechanisms, []);
+  assert.deepEqual(native.stored, []);
+  assert.equal(deadlines.size, 0);
+});
+
+test('disposing during a normal in-flight handler holds the lane through the teardown task', async () => {
+  const { host, mount, elapse, deadlines } = makeHost(realCompiler());
+  let owner;
+  configure(host, item => { owner = item; mount(item); }, item => item.disposed());
+  const request = host.beginSuppliedCheck();
+  const {candidateId} = JSON.parse(await request.compile(app, dealui));
+  assert.equal(numberField(await request.step(candidateId, 'start', 0, 'null')).value, 3);
+  const step = assert.rejects(request.step(candidateId, 'handler', 0, 'null'), {code: 'CANCELLED'});
+  let closed = false;
+  const dispose = request.dispose().then(() => { closed = true; });
+  await step;
+  assert.equal(owner.terminationAccepted, true);
+  assert.equal(owner.componentDisposed, false);
+  owner.exited(1);
+  await Promise.resolve();
+  elapse(0);
+  // The detach callback and already-observed disposal can settle in separate
+  // promise jobs. Drain the current task before advancing the UI timer.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.componentDisposed, true);
+  assert.equal(closed, false);
+  assert.throws(() => host.beginSuppliedCheck(), /already active/);
+  elapse(0);
+  await dispose;
+  await host.beginSuppliedCheck().dispose();
+  assert.equal(deadlines.size, 0);
+});
+
+test('provider declarations refuse before queuing; unobserved exit prevents finish and disables further checking', async () => {
+  const { host, native, mount, elapse, deadlines } = makeHost(realCompiler());
+  let owner;
+  configure(host, item => { owner = item; mount(item); }, item => item.disposed());
+  const original = native.getCompileAssets;
+  native.getCompileAssets = () => JSON.stringify({...compileAssets, hostDecls: {provider: 'declaration'}});
+  const blocked = host.beginSuppliedCheck();
+  await assert.rejects(blocked.compile(app, dealui), /Unsupported compile assets host declarations/);
+  assert.equal(host.compileWorkers.every(w => w.jobs.length === 0), true);
+  await blocked.dispose();
+  native.getCompileAssets = original;
+  const request = host.beginSuppliedCheck();
+  const {candidateId} = JSON.parse(await request.compile(app, dealui));
+  assert.equal(numberField(await request.step(candidateId, 'start', 0, 'null')).value, 3);
+  const finish = assert.rejects(request.finish(candidateId), {code: 'CLEANUP', message: /renderer exit not observed/});
+  await Promise.resolve();
+  elapse(5000);
+  await Promise.resolve();
+  elapse(0);
+  await new Promise(resolve => setImmediate(resolve));
+  elapse(0);
+  await finish;
+  assert.equal(owner.componentDisposed, true);
+  await assert.rejects(request.dispose(), {code: 'CLEANUP'});
+  assert.throws(() => host.beginSuppliedCheck(), {code: 'CLEANUP'});
+  assert.equal(deadlines.size, 0);
 });
 
 test('checked requests never fall back to the legacy compile lane', () => {
