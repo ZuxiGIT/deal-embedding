@@ -130,8 +130,9 @@ function jvmFacts(t, input, view, payloadOnly = false) {
     .map(n => ({ sourcePath: n, js: read(path.join(output, n)) }));
   const digest = JSON.parse(read(path.join(project, 'bridge-digest.json')));
   assert.match(digest, /^[0-9a-f]{64}$/);
-  assert.equal(loadArtifacts(artifacts).entry.bridgeSchemaDigest.$f(), digest);
-  return { compilerFacts: JSON.parse(read(path.join(project, 'compiler-facts.json'))), digest,
+  const { entry } = loadArtifacts(artifacts);
+  assert.equal(entry.bridgeSchemaDigest.$f(), digest);
+  return { compilerFacts: JSON.parse(read(path.join(project, 'compiler-facts.json'))), digest, entry,
     effectHandlers: JSON.parse(read(path.join(project, 'effect-handlers.json'))) };
 }
 
@@ -221,6 +222,57 @@ test('correlated checked artifacts execute genuine numeric checker exports, neve
   assert.equal(tree.component, 'ui.Column');
   assert.equal(tree.children[0].component, 'ui.NumberField');
   assert.equal(entry.payloadType_0.$f(), 'number');
+});
+
+test('compiled worker session bridges match the JVM session reference', t => {
+  const input = frozenInputs();
+  input.externals['embedding/graphics'] = graphics;
+  input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.importTargets['contracts/graphics.d.deal'] = {};
+  const { entry } = artifactExports(run(input));
+  const { entry: reference } = jvmFacts(t, input, dealui);
+  const frame = current => [current.visible, current.previous, current.delta];
+  function sampleFrames(bridge) {
+    const visibility = bridge.bridgeFrameVisibility.$f;
+    const sample = bridge.bridgeFrameSample.$f;
+    const hidden = visibility(false);
+    assert.equal(sample(hidden, 100), hidden);
+    let current = visibility(true);
+    const frames = [frame(hidden), frame(current)];
+    for (const now of [100, 116.5, 116.5, 90, 93]) {
+      current = sample(current, now);
+      frames.push(frame(current));
+    }
+    frames.push(frame(sample(visibility(false), 1000)), frame(sample(visibility(true), 2000)));
+    return frames;
+  }
+  const frames = sampleFrames(entry);
+  assert.deepEqual(frames, sampleFrames(reference));
+  assert.deepEqual(frames, [[false, -1, -1], [true, -1, -1], [true, 100, 0], [true, 116.5, 16.5],
+    [true, 116.5, 0], [true, 90, 0], [true, 93, 3], [false, -1, -1], [true, 2000, 0]]);
+
+  function failure(call) {
+    try { call(); } catch (error) { return [error.$dealCode ?? error.name, error.message]; }
+    assert.fail('Expected a session bridge to reject its input');
+  }
+  for (const visible of [false, true]) {
+    for (const time of [-1, NaN, Infinity, -Infinity]) {
+      const invalid = bridge => failure(() => bridge.bridgeFrameSample.$f(bridge.bridgeFrameVisibility.$f(visible), time));
+      const error = invalid(entry);
+      assert.deepEqual(error, invalid(reference));
+      assert.deepEqual(error, ['UI3006', 'Invalid frame time']);
+    }
+  }
+
+  for (const [text, expected] of [['0', 0], ['-0', -0], [' \t\n-12.5\r ', -12.5], ['2E-3', 0.002], ['1e+2', 100]]) {
+    const actual = entry.bridgePayloadNumber.$f(text);
+    assert.equal(actual, reference.bridgePayloadNumber.$f(text), JSON.stringify(text));
+    assert.equal(actual, expected, JSON.stringify(text));
+  }
+  for (const text of ['', '+1', '.1', '01', '1e+', '0x10', 'NaN', 'Infinity', '\u00a01', '"1"', 'null', 'true', '[]', '{}', '1e999']) {
+    assert.deepEqual(failure(() => entry.bridgePayloadNumber.$f(text)),
+      failure(() => reference.bridgePayloadNumber.$f(text)), JSON.stringify(text));
+  }
 });
 
 test('real external nominal completion uses selected declaration and application provider bytes', t => {
@@ -449,6 +501,35 @@ test('selected framework bytes are used both in original modules and flattened e
   refused(run(input), /Unsupported flattened framework namespace reference/);
 });
 
+test('session bridges use the selected session source and refuse an incompatible target', () => {
+  const input = frozenInputs();
+  const original = input.modules['ui.session'];
+  input.modules['alternate.session'] = original.replace('return value;', 'return value + 1;')
+    .replace('previous:-1,delta:-1', 'previous:-2,delta:-3');
+  input.sourceFiles['alternate.session'] = 'alternate/session.deal';
+  input.importTargets['alternate/session.deal'] = {};
+  input.frameworkModules.session = 'alternate/session.deal';
+  const { entry } = artifactExports(run(input));
+  assert.equal(entry.bridgePayloadNumber.$f('12'), 13);
+  assert.equal(entry.bridgeFrameVisibility.$f(false).delta, -3);
+  input.modules['alternate.session'] = original.replace('export function payloadNumber', 'function payloadNumber');
+  refused(run(input), /Invalid checked session bridge target: alternate\/session\.deal -> payloadNumber/);
+});
+
+test('session bridge opt-in refuses source masking and potentially captured flattened references', () => {
+  const input = frozenInputs();
+  const original = input.modules['ui.session'];
+  // The raw template bytes differ from the parser's directive-masked source.
+  input.modules['ui.session'] = original.replace('JSON.parse(text)',
+    'JSON.parse(text === `payload\n// @ui-update\n` ? "11" : "22")');
+  refused(run(input), /^Unsupported masked framework source: ui\/session\.deal$/);
+  input.modules['ui.core'] += '\nexport function selectedValue(): number { return 11; }\n';
+  input.modules['ui.session'] = 'import * as core from "./core";\n' + original
+    + '\nexport function probeShadow(selectedValue: () => number): string { return `🛰 ${core.selectedValue()}`; }\n';
+  input.importTargets['ui/session.deal']['./core'] = 'ui/core.deal';
+  refused(run(input), /^Potential shadowing of flattened framework member: ui\/session\.deal -> selectedValue$/);
+});
+
 test('rejects mismatched application/declaration identities and missing or surplus edges', () => {
   const input = withGraphics();
   refused(run(input, dealui, app), /application, pack or unit inventory/);
@@ -510,7 +591,7 @@ test('legacy generation still runs independently without checked exports', () =>
   assert.equal(legacy.stage, 'compiled');
   assert.equal(legacy.result.diagnostics.status, 'accepted');
   assert.equal(legacy.result.internalError, null);
-  assert.doesNotMatch(legacy.result.source, /export function (?:check(?:HandlerCount|Action_)|bridgeSchemaDigest)/);
+  assert.doesNotMatch(legacy.result.source, /export function (?:check(?:HandlerCount|Action_)|bridgeSchemaDigest|bridgePayloadNumber|bridgeFrameVisibility|bridgeFrameSample)/);
   const bad = JSON.parse(compileCandidateWire(app, dealui.replace('state.value', 'state.missing'),
     JSON.stringify({ pack, framework, hostDecls: {}, std: {}, runtime })));
   assert.equal(bad.stage, 'ui-failed');

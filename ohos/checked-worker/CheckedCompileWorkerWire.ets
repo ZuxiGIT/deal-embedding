@@ -255,8 +255,9 @@ function compileChecked(deal: string, dealui: string, inputsJson: string): strin
   // The bridge digest covers every supplied declaration, including those
   // omitted from the generated entry's imports. Use the same specifier/file
   // inventory subsequently passed to the full project compiler.
+  // Opt in to compiler-owned session bridges only in this checked lane.
   const checked = generateUiChecked(UI_FILE, dealui, APP_FILE, PACK_SPECIFIER, pack,
-    new UiGenerationSources(sources, targets, framework, entryDeclarations, externalFiles));
+    new UiGenerationSources(sources, targets, framework, entryDeclarations, externalFiles, true));
   const generated = checked.generated;
   if (generated === null || checked.diagnostics.length !== 0) {
     return sourceFailure(checked.diagnostics, sources);
