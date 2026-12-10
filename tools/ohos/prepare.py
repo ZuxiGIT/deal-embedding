@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage only framework runtime resources and the canonical compiler."""
+"""Stage framework runtime resources, the canonical compiler and the candidate worker."""
 import hashlib
 import json
 from pathlib import Path
@@ -42,6 +42,17 @@ def main():
             shutil.copyfile(ROOT / 'android/assets/embedding/bindings' / name, raw / name)
         resources = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(raw.iterdir())}
         subprocess.run(['python3', TOOLS / 'sync-compiler.py'], check=True)
+        # The opt-in checked worker is package source only in the explicit
+        # nonpublication candidate lane. It is copied next to CompileWorkerWire
+        # so its relative imports use the synchronized compiler. Production
+        # preparation removes a previously staged candidate copy and never
+        # publishes the worker.
+        for name in ('CheckedCompileWorkerWire.ets', 'PayloadConsumption.ets'):
+            target = MODULE / 'ets' / name
+            if provenance['mode'] == 'local-candidate':
+                shutil.copyfile(ROOT / 'ohos/checked-worker' / name, target)
+            else:
+                target.unlink(missing_ok=True)
         if dependencies.admitted() != provenance:
             raise ValueError('Preparation inputs changed')
         (raw / 'manifest.json').write_text(json.dumps({'adapterVersion': 1,
