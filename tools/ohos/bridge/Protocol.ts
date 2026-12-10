@@ -339,7 +339,9 @@ export class HostSession {
   public publishedSerial = 0;
   private ids = 0;
   private capabilityId = 0;
-  private operations = new Set<number>();
+  // Direct renderer actions and observations have no public dispatch waiter.
+  // An awaited action owns its settlement callback under the same bounded ID.
+  private operations = new Map<number, ((error: string | null) => void) | null>();
   private pending = new Set<number>();
   private incoming = new Budget();
   private outgoing = new Budget();
@@ -406,9 +408,15 @@ export class HostSession {
         };
         this.later(serve);
       } else if (m.kind === 'accepted' || m.kind === 'error') {
-        requireValue(m.id === 0 || this.operations.delete(m.id!), 'Uncorrelated operation');
-        this.status(m.kind === 'accepted' ? 'Action admitted; not completion or publication' : m.error!);
-        if (m.id === 0) this.close('Page fault: ' + m.error);
+        if (m.id === 0) {
+          this.close('Page fault: ' + m.error);
+        } else {
+          requireValue(this.operations.has(m.id!), 'Uncorrelated operation');
+          const settle = this.operations.get(m.id!);
+          this.operations.delete(m.id!);
+          if (settle != null) settle(m.kind === 'accepted' ? null : m.error!);
+          this.status(m.kind === 'accepted' ? 'Action processed; not effect completion or publication' : m.error!);
+        }
       } else if (m.kind === 'effect') {
         this.status('Effect ' + m.phase);
         this.effect(m.phase as string, m.actionId as number);
@@ -426,6 +434,17 @@ export class HostSession {
     } catch (_) { this.close('Native acceptance failed'); }
   }
   action(slot: number, version: number, payload: Payload = null): number {
+    return this.sendAction(slot, version, payload, null);
+  }
+  dispatch(slot: number, version: number, payload: string | null): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.sendAction(slot, version, payload, (error: string | null) => {
+        if (error === null) resolve();
+        else reject(new Error(error));
+      });
+    });
+  }
+  private sendAction(slot: number, version: number, payload: Payload, settle: ((error: string | null) => void) | null): number {
     if (!this.active || !this.ready || this.current === null || this.serial !== this.publishedSerial ||
         this.current!.version !== version || !hasSlot(this.current!.tree, slot) || this.operations.size >= MAX_PENDING) {
       console.info('DEAL_ACTION reject active=' + this.active + ' ready=' + this.ready + ' serial=' + this.serial +
@@ -434,21 +453,26 @@ export class HostSession {
       requireValue(false, 'Action not ready/stale');
     }
     const id = ++this.ids;
-    this.operations.add(id);
+    this.operations.set(id, settle);
     try { this.send('action', {id, version, slot, payload}); }
     catch (_) { this.close('Action transport failed'); }
     return id;
   }
   observe(): void {
     requireValue(this.active && this.ready && this.operations.size < MAX_PENDING, 'Observe not ready');
-    const id = ++this.ids; this.operations.add(id);
+    const id = ++this.ids; this.operations.set(id, null);
     try { this.send('observe', {id}); }
     catch (_) { this.close('Observation transport failed'); }
   }
   close(reason: string): void {
     if (!this.active) return;
-    this.active = false; this.ready = false; this.pending.clear(); this.operations.clear(); this.current = null;
+    this.active = false; this.ready = false; this.pending.clear(); this.current = null;
+    const message = reason.slice(0, 256);
+    for (const settle of this.operations.values()) {
+      if (settle !== null) settle(message);
+    }
+    this.operations.clear();
     try { this.send('dispose'); } catch (_) {}
-    this.status(reason.slice(0, 256));
+    this.status(message);
   }
 }

@@ -592,7 +592,7 @@ export class EmbeddingHost {
     }
   }
 
-  private dispatch(op: MechanismOp): void {
+  private async dispatch(op: MechanismOp): Promise<void> {
     const ref = op.args[0] as IdRef;
     const slot = op.args[1] as number;
     const entry = this.sessions.get(ref.id);
@@ -601,15 +601,19 @@ export class EmbeddingHost {
       return;
     }
     try {
-      const current = entry.owner.session.current;
+      const payload = op.args[2] as string | null;
+      if (payload !== null && typeof payload !== 'string') throw new Error('Invalid dispatch payload');
+      const session = entry.owner.session;
+      const current = session.current;
       if (current === null) throw new Error('No snapshot');
-      entry.owner.session.action(slot, current.version);
-      this.reply(op.id, true, null, '', '');
+      await session.dispatch(slot, current.version, payload);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Dispatch rejected';
       this.status = 'dispatch error: ' + message;
       this.reply(op.id, false, null, 'EMBEDDING_FAILED', message);
+      return;
     }
+    this.reply(op.id, true, null, '', '');
   }
 
   private published(op: MechanismOp): void {
