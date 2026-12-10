@@ -131,6 +131,35 @@ test('timeout, disposal and send failure reject outstanding public calls once', 
   }
 });
 
+test('unsuccessful renderer termination is retried on live owner disposal', async t => {
+  for (const outcome of ['false', 'throw']) {
+    await t.test(outcome, () => {
+      const h = live();
+      h.owner.controller.terminateRenderProcess = () => {
+        h.exits.push(true);
+        if (h.exits.length === 1) {
+          if (outcome === 'throw') throw new Error('Renderer not initialized');
+          return false;
+        }
+        return true;
+      };
+      h.owner.terminate();
+      assert.equal(h.owner.live, false);
+      assert.equal(h.owner.terminationRequested, true);
+      assert.equal(h.owner.terminationAccepted, false);
+      assert.equal(h.owner.exitObserved, false);
+      assert.equal(h.exits.length, 1);
+      h.owner.disposed();
+      assert.equal(h.exits.length, 2);
+      assert.equal(h.owner.terminationAccepted, true);
+      assert.equal(h.owner.componentDisposed, true);
+      assert.equal(h.owner.exitObserved, false);
+      h.owner.exited(1);
+      assert.equal(h.owner.exitObserved, true);
+    });
+  }
+});
+
 test('local admission stays bounded and an invalid or repeated receipt cannot settle another action', async () => {
   const h = live();
   h.dispatch(50, null, SLOT, 'closed');

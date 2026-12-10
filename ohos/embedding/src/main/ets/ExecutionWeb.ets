@@ -1,76 +1,38 @@
 import webview from '@ohos.web.webview';
 import { HostSession, Snapshot, Message, decode, BOOTSTRAP, ORIGIN, ResourceGate } from './Protocol';
 
-export class NativeOwner {
+// Shared exact-origin Web resource and port lifetime. Subclasses own only the
+// application protocol; the checking subclass has no HostSession or services.
+export abstract class RestrictedOwner {
   public controller: webview.WebviewController = new webview.WebviewController();
-  public session: HostSession;
   public ports: webview.WebMessagePort[] = [];
   public live: boolean = true;
   private begun: boolean = false;
   private bound: boolean = false;
   private resourcesGate: ResourceGate = new ResourceGate();
-  private timer: number = -1;
-  private operationTimers: Map<number, number> = new Map();
-  private lifetimeTimer: number = -1;
   public exitObserved: boolean = false;
+  public exitReason: number = -1;
   public terminationRequested: boolean = false;
-
+  public terminationAccepted: boolean = false;
+  public componentDisposed: boolean = false;
+  public portCloseFailed: boolean = false;
   public epoch: number;
   private resources: Map<string, ArrayBuffer>;
-  private status: (message: string) => void;
-  private fault: (reason: string) => void;
-  private effect: (phase: string, actionId: number) => void;
+  protected status: (message: string) => void;
+  private portTransferred: boolean = false;
 
-  constructor(epoch: number, resources: Map<string, ArrayBuffer>,
-    render: (snapshot: Snapshot, serial: number) => void, status: (message: string) => void,
-    fault: (reason: string) => void, effect: (phase: string, actionId: number) => void) {
+  constructor(epoch: number, resources: Map<string, ArrayBuffer>, status: (message: string) => void) {
     this.epoch = epoch;
-    this.resources = resources;
+    this.resources = new Map(resources);
     this.status = status;
-    this.fault = fault;
-    this.effect = effect;
-    this.session = new HostSession(epoch,
-      (raw: string) => {
-        if (this.ports.length !== 2) throw new Error('Port unavailable');
-        const message = decode(raw, 'host');
-        if (message.kind === 'action' || message.kind === 'observe') this.watch(message.id!);
-        this.ports[1].postMessageEvent(raw);
-      }, render, (message: string) => {
-        this.status(message);
-        if (!this.session.active) {
-          this.fault(message);
-          this.retirePorts();
-        }
-      }, (phase: string, actionId: number) => {
-        this.effect(phase, actionId);
-      }, (work: () => void) => { setTimeout(work, 20); });
-    this.timer = setTimeout(() => {
-      if (this.live && (!this.session.ready || this.session.publishedSerial === 0)) {
-        this.stop('Startup/native acceptance deadline elapsed');
-      }
-    }, 5000);
-    this.lifetimeTimer = setTimeout(() => this.stop('Session lifetime elapsed'), 600000);
   }
 
-  private watch(id: number): void {
-    const timer = setTimeout(() => {
-      this.operationTimers.delete(id);
-      if (this.live) this.stop('Operation acknowledgement deadline elapsed');
-    }, 2000);
-    this.operationTimers.set(id, timer);
-  }
+  protected abstract received(raw: webview.WebMessage): void;
+  protected abstract closed(reason: string): void;
 
-  private received(raw: webview.WebMessage): void {
-    if (!this.live) return;
-    let message: Message;
-    try { message = decode(raw, 'page'); }
-    catch (_) { this.session.receive(raw); return; }
-    this.session.receive(raw);
-    if (this.live && this.session.active && message.epoch === this.epoch &&
-        (message.kind === 'accepted' || message.kind === 'error') && this.operationTimers.has(message.id!)) {
-      clearTimeout(this.operationTimers.get(message.id!)!);
-      this.operationTimers.delete(message.id!);
-    }
+  protected send(raw: string): void {
+    if (!this.live || this.ports.length !== 2) throw new Error('Port unavailable');
+    this.ports[1].postMessageEvent(raw);
   }
 
   stop(reason: string): void {
@@ -127,37 +89,42 @@ export class NativeOwner {
         this.received(data);
       });
       this.controller.postMessage(JSON.stringify({v: 1, epoch: this.epoch, kind: 'bind'}), [this.ports[0]], ORIGIN);
-      this.status('Exact-origin port sent; awaiting checked session readiness');
+      this.portTransferred = true;
+      this.status('Exact-origin port sent; awaiting readiness');
     } catch (_) { this.close('Exact-origin port setup failed'); }
   }
 
-  private retirePorts(): void {
+  protected retirePorts(): void {
     this.live = false;
-    clearTimeout(this.timer);
-    for (const timer of this.operationTimers.values()) clearTimeout(timer);
-    this.operationTimers.clear();
-    for (const port of this.ports) {
-      try { port.close(); } catch (_) {}
+    this.resources.clear();
+    for (let index = 0; index < this.ports.length; index++) {
+      // The page owns the transferred endpoint, which exits with its renderer.
+      if (index === 0 && this.portTransferred) continue;
+      try { this.ports[index].close(); } catch (_) { this.portCloseFailed = true; }
     }
     this.ports = [];
   }
 
   close(reason: string): void {
+    if (!this.live) return;
     console.info('DEAL_OWNER_CLOSE ' + reason);
-    this.session.close(reason);
-    this.retirePorts();
+    // Let the live protocol send its final dispose while the port is still
+    // available. Checking has no page-side disposal protocol.
+    try { this.closed(reason); } finally { this.retirePorts(); }
   }
 
   terminate(): void {
     this.stop('Manual renderer termination');
   }
 
-  private requestTermination(reason: string): void {
-    if (this.exitObserved) return;
+  protected requestTermination(reason: string): void {
+    // A failed request is not termination. A later lifecycle event (including
+    // component disposal) may retry; an accepted request still needs an exit event.
+    if (this.exitObserved || this.terminationAccepted) return;
     this.terminationRequested = true;
     try {
-      const result = this.controller.terminateRenderProcess();
-      if (!this.exitObserved) this.status(reason + '; terminateRenderProcess=' + result + '; exit not observed');
+      this.terminationAccepted = this.controller.terminateRenderProcess();
+      if (!this.exitObserved) this.status(reason + '; terminateRenderProcess=' + this.terminationAccepted + '; exit not observed');
     } catch (_) {
       if (!this.exitObserved) this.status(reason + '; termination API failed; exit not observed');
     }
@@ -168,23 +135,90 @@ export class NativeOwner {
   }
 
   disposed(): void {
+    this.componentDisposed = true;
     this.stop('Web component disposed');
-    clearTimeout(this.lifetimeTimer);
   }
 
   exited(reason: number): void {
     this.exitObserved = true;
-    clearTimeout(this.lifetimeTimer);
+    this.exitReason = reason;
     this.close('Renderer exit event observed; reason=' + reason);
     this.status('Renderer exit EVENT observed; reason=' + reason);
   }
 }
 
+export class NativeOwner extends RestrictedOwner {
+  public session: HostSession;
+  private timer: number = -1;
+  private operationTimers: Map<number, number> = new Map();
+  private lifetimeTimer: number = -1;
+  private fault: (reason: string) => void;
+
+  constructor(epoch: number, resources: Map<string, ArrayBuffer>,
+    render: (snapshot: Snapshot, serial: number) => void, status: (message: string) => void,
+    fault: (reason: string) => void, effect: (phase: string, actionId: number) => void) {
+    super(epoch, resources, status);
+    this.fault = fault;
+    this.session = new HostSession(epoch,
+      (raw: string) => {
+        const message = decode(raw, 'host');
+        if (message.kind === 'action' || message.kind === 'observe') this.watch(message.id!);
+        this.send(raw);
+      }, render, (message: string) => {
+        this.status(message);
+        if (!this.session.active) {
+          this.fault(message);
+          this.retirePorts();
+          this.clearTimers();
+        }
+      }, effect, (work: () => void) => { setTimeout(work, 20); });
+    this.timer = setTimeout(() => {
+      if (this.live && (!this.session.ready || this.session.publishedSerial === 0)) {
+        this.stop('Startup/native acceptance deadline elapsed');
+      }
+    }, 5000);
+    this.lifetimeTimer = setTimeout(() => this.stop('Session lifetime elapsed'), 600000);
+  }
+
+  private watch(id: number): void {
+    const timer = setTimeout(() => {
+      this.operationTimers.delete(id);
+      if (this.live) this.stop('Operation acknowledgement deadline elapsed');
+    }, 2000);
+    this.operationTimers.set(id, timer);
+  }
+
+  protected received(raw: webview.WebMessage): void {
+    if (!this.live) return;
+    let message: Message;
+    try { message = decode(raw, 'page'); }
+    catch (_) { this.session.receive(raw); return; }
+    this.session.receive(raw);
+    if (this.live && this.session.active && message.epoch === this.epoch &&
+        (message.kind === 'accepted' || message.kind === 'error') && this.operationTimers.has(message.id!)) {
+      clearTimeout(this.operationTimers.get(message.id!)!);
+      this.operationTimers.delete(message.id!);
+    }
+  }
+
+  private clearTimers(): void {
+    clearTimeout(this.timer);
+    clearTimeout(this.lifetimeTimer);
+    for (const timer of this.operationTimers.values()) clearTimeout(timer);
+    this.operationTimers.clear();
+  }
+
+  protected closed(reason: string): void {
+    this.clearTimers();
+    this.session.close(reason);
+  }
+}
+
 @Component
 export struct ExecutionWeb {
-  owner: NativeOwner | null = null;
+  owner: RestrictedOwner | null = null;
 
-  private requiredOwner(): NativeOwner {
+  private requiredOwner(): RestrictedOwner {
     const owner = this.owner;
     if (owner === null) throw new Error('Execution owner required');
     return owner;

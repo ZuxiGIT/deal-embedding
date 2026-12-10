@@ -89,7 +89,9 @@ export default { system: appTasks, plugins: [] };""")
     index = library / 'Index.ets'
     index.write_text(index.read_text()
                      + "export { compileCheckedWorkerRequest } from './src/main/ets/CheckedCompileWorkerWire';\n"
-                     + "export { buildPackagedCheckedWorkerInputs } from './src/main/ets/CheckedConsumerApi';\n")
+                     + "export { buildPackagedCheckedWorkerInputs } from './src/main/ets/CheckedConsumerApi';\n"
+                      + "export { CheckedExecutionOwner, configureCheckingRenderer, CHECKING_ASSETS } from './src/main/ets/CheckedExecutionOwner';\n"
+                      + "export { stageSuppliedCandidate, CheckedStagedCandidate, CheckedStageResult } from './src/main/ets/CheckedCandidateStage';\n")
 
 
 def inspect_har(project, artifact, provenance, stage):
@@ -120,7 +122,8 @@ def inspect_har(project, artifact, provenance, stage):
         raise ValueError('HAR resource provenance mismatch')
     expected_resources = {'bootstrap.html', 'protocol.js', 'session.js', 'adapter.js', 'checkpoint.js',
                           'prop-constraints.json', 'card-profile.json', 'prop-declarations.json',
-                          'text-pattern.js', 'renderer-admission.js'}
+                          'text-pattern.js', 'renderer-admission.js', 'sandbox.js',
+                          'persisted-copy.js', 'checking-session.js', 'checking-adapter.js'}
     if set(manifest['resources']) != expected_resources:
         raise ValueError('Unexpected HAR manifest resource inventory')
     for name, value in manifest['resources'].items():
@@ -128,9 +131,14 @@ def inspect_har(project, artifact, provenance, stage):
             raise ValueError('HAR runtime resource drift: ' + name)
     if set(n[len(resources):] for n in names if n.startswith(resources)) != expected_resources | {'manifest.json'}:
         raise ValueError('Unexpected HAR runtime resource')
-    for name in ('text-pattern.js', 'renderer-admission.js'):
-        if manifest['resources'][name] != provenance['inputs']['embedding']['files']['android/assets/embedding/bindings/' + name]:
-            raise ValueError('HAR shared renderer binding provenance mismatch: ' + name)
+    embedding_files = provenance['inputs']['embedding']['files']
+    for name in ('text-pattern.js', 'renderer-admission.js', 'sandbox.js', 'persisted-copy.js', 'checking-session.js'):
+        if manifest['resources'][name] != embedding_files['android/assets/embedding/bindings/' + name]:
+            raise ValueError('HAR shared binding provenance mismatch: ' + name)
+    if manifest['resources']['checking-adapter.js'] != embedding_files['ohos/checked-worker/checking-adapter.js']:
+        raise ValueError('HAR checking adapter provenance mismatch')
+    if digest(files['package/src/main/ets/CheckedExecutionOwner.ets']) != embedding_files['ohos/checked-worker/CheckedExecutionOwner.ets']:
+        raise ValueError('HAR checking owner provenance mismatch')
     # The shared Deal UI runtime scripts are packaged verbatim; checkpoint.js keeps
     # Android's sandbox-evaluation ownership and is not part of RESOURCE_NAMES.
     for name in ('session.js', 'checkpoint.js'):
