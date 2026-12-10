@@ -9,6 +9,7 @@ const test = require('node:test');
 const { spawnSync } = require('node:child_process');
 const { build } = require('../../tools/ohos/build-native.cjs');
 const { sha256 } = require('../../tools/ohos/native-packaging.cjs');
+const { EXTERNALS } = require('../../tools/ohos/checked-inputs.cjs');
 assert.equal(process.env.DEAL_NATIVE_TEST_MODE, 'local-candidate');
 const stage = build();
 const inventory = JSON.parse(fs.readFileSync(path.join(stage, 'inventory.json')));
@@ -70,6 +71,26 @@ test('generated header preserves complete compiled bytes/paths and independent b
   }
   assert.match(native, /for \(const auto& bundle : embedding_native::bundles\)/);
   assert.doesNotMatch(native, /STD_[A-Z]+_JS|GEN_GENERATION_JS|APPLICATION_JS/);
+});
+
+test('staged checked inputs preserve the frozen Android fixed declaration identity', () => {
+  assert.equal(inventory.checkedInputs.format, 'embedding-ohos-checked-inputs-v1');
+  assert.deepEqual(inventory.checkedInputs.application,
+    { module: 'experience', source: 'experience.deal', view: 'experience.dealui' });
+  const android = fs.readFileSync(path.join(__dirname, '../../android/src/compiler/ExperienceCompiler.kt'), 'utf8');
+  const fixed = [...android.matchAll(/externals\.put\(\s*"([^"]+)"\s*,\s*JSONObject\(\)\.put\(\s*"declaration"\s*,\s*"([^"]+)"\s*\)\s*\)/g)]
+    .map(match => [match[1], match[2]]);
+  assert.deepEqual(Object.entries(inventory.checkedInputs.externals)
+    .map(([specifier, item]) => [specifier, item.file]), fixed);
+  assert.deepEqual(Object.keys(inventory.checkedInputs.externals).sort(),
+    EXTERNALS.map(item => item.specifier).sort());
+  for (const item of EXTERNALS) {
+    const record = inventory.checkedInputs.externals[item.specifier];
+    assert.equal(record.path, 'checked-inputs/' + item.file);
+    const staged = fs.readFileSync(path.join(stage, record.path));
+    assert.equal(sha256(staged), record.sha256, item.specifier);
+    assert.deepEqual(staged, fs.readFileSync(record.source), item.specifier);
+  }
 });
 
 test('production native inventory bootstrap invokes actual current create with waits=8 and typed roundtrip', () => {
@@ -178,6 +199,45 @@ for (const [label, change] of [
   assert.notEqual(result.status, 0, result.stdout);
   assert.match(result.stderr, /compiler input closure|Direct source provenance mismatch/);
   assert.deepEqual(fs.readFileSync(path.join(copy, 'controller_bundle.h')), before);
+});
+
+// The checked-input closure is validated against the independent dependency
+// source manifest, not just its self-declared hashes.
+for (const [label, change, diagnostic] of [
+  ['missing fixed declaration', inv => { delete inv.checkedInputs.externals['embedding/day']; },
+    /Incomplete\/unexpected checked external inventory/],
+  ['unexpected fixed declaration', inv => {
+    inv.checkedInputs.externals['host/extra'] = inv.checkedInputs.externals['embedding/day'];
+  }, /Incomplete\/unexpected checked external inventory/],
+  ['wrong application identity', inv => { inv.checkedInputs.application.module = 'app'; },
+    /Unsupported checked input identity/],
+  ['wrong fixed filename', inv => {
+    inv.checkedInputs.externals['embedding/day'].file = 'graphics.d.deal';
+  }, /Invalid checked external input/],
+  ['changed declaration with updated self hash', (inv, copy) => {
+    const item = inv.checkedInputs.externals['embedding/day'];
+    const file = path.join(copy, item.path);
+    fs.appendFileSync(file, '\n// changed declaration\n');
+    item.sha256 = sha256(fs.readFileSync(file));
+  }, /Direct source provenance mismatch/],
+  ['wrong declaration source path with same bytes', inv => {
+    inv.checkedInputs.externals['embedding/day'].source =
+      inv.checkedInputs.externals['embedding/graphics'].source;
+  }, /Direct source provenance mismatch/],
+]) test('checked input identity/provenance preserves the header: ' + label, () => {
+  const copy = fs.mkdtempSync('/tmp/opencode/embedding-checked-inputs-negative-');
+  try {
+    fs.cpSync(stage, copy, { recursive: true });
+    const inv = JSON.parse(JSON.stringify(inventory));
+    change(inv, copy);
+    fs.writeFileSync(path.join(copy, 'inventory.json'), JSON.stringify(inv));
+    const target = path.join(copy, 'controller_bundle.h');
+    const before = fs.readFileSync(target);
+    const result = generate(copy);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, diagnostic);
+    assert.deepEqual(fs.readFileSync(target), before);
+  } finally { fs.rmSync(copy, { recursive: true, force: true }); }
 });
 
 // The actual stager is the positive control above. For provenance mutations,

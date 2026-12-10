@@ -3,9 +3,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { write, embedding, deal } = require('./compiler.cjs');
+const { write, embedding, ui, deal } = require('./compiler.cjs');
 const { sha256 } = require('./native-packaging.cjs');
 const { prepareProject, compileBundle } = require('./native-packaging.cjs');
+const { stage: stageCheckedInputs } = require('./checked-inputs.cjs');
 
 function checkDependencies() {
   return JSON.parse(execFileSync('python3', [path.join(__dirname, 'dependencies.py'), '--inspect'],
@@ -32,7 +33,6 @@ function build() {
       bindings[name] = { path: 'bindings/' + name + '.js', source, sha256: sha256(bytes) };
     }
     const compileInputs = {};
-    const { ui } = require('./compiler.cjs');
     const sources = { pack: path.join(embedding, 'ui/platform.dealui-pack') };
     for (const name of fs.readdirSync(path.join(ui, 'ui')).filter(n => n.endsWith('.deal')).sort()) {
       sources['framework/' + name] = path.join(ui, 'ui', name);
@@ -42,13 +42,23 @@ function build() {
       write(path.join(stage, relative), bytes);
       compileInputs[name] = { path: relative, source, sha256: sha256(bytes) };
     }
+    // The fixed framework/host declaration closure for a capability-free
+    // supplied `experience` compile. No capability contract is staged here.
+    const checkedInputs = stageCheckedInputs(stage, { embedding, ui });
     const inventory = { format: 'embedding-ohos-native-inventory-v1', languageVersion: '1.6',
-      consumer: 'native-factories-v1', testOnly: provenance.mode === 'local-candidate', bindings, compileInputs, bundles };
+      consumer: 'native-factories-v1', testOnly: provenance.mode === 'local-candidate',
+      bindings, compileInputs, checkedInputs, bundles };
     const after = checkDependencies();
     if (JSON.stringify(after) !== JSON.stringify(provenance)) throw Error('Dependency inputs changed during staging');
     const inputs = JSON.parse(fs.readFileSync(path.join(stage, 'inputs.json'), 'utf8'));
     for (const input of inputs) {
       if (sha256(fs.readFileSync(input.source)) !== input.sha256) throw Error('Input changed during staging: ' + input.source);
+    }
+    for (const item of Object.values(checkedInputs.externals)) {
+      if (sha256(fs.readFileSync(item.source)) !== item.sha256
+          || sha256(fs.readFileSync(path.join(stage, item.path))) !== item.sha256) {
+        throw Error('Checked input changed during staging: ' + item.source);
+      }
     }
     inventory.provenance = Object.fromEntries(['dependencies.json', 'inputs.json'].map(relative =>
       [relative, sha256(fs.readFileSync(path.join(stage, relative)))]));

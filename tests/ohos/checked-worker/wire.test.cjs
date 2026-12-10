@@ -8,6 +8,7 @@ const test = require('node:test');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { compileController, plain, tick } = require('../compiled-controller-harness.cjs');
+const { stage: stageCheckedInputs } = require('../../../tools/ohos/checked-inputs.cjs');
 
 // Require the named immutable local-candidate snapshot, not compiler.cjs's
 // prior checkpoint or the production dependency selector. Verify the bytes
@@ -206,6 +207,30 @@ export function applyCompletion(state: AppState, action: Completed): AppState {
   input.importTargets['contracts/graphics.d.deal'] = {};
   return input;
 }
+
+test('ordinary checked compilation consumes the fixed staged Android declaration closure', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'deal-checked-worker-inputs-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const staged = stageCheckedInputs(directory, { embedding: root, ui });
+  const imports = Object.keys(staged.externals);
+  const source = imports.map((specifier, index) =>
+    `import * as host${index} from "${specifier}";\n`).join('') + app;
+  const input = frozenInputs(source);
+  for (const [specifier, item] of Object.entries(staged.externals)) {
+    input.externals[specifier] = read(path.join(directory, item.path));
+    input.externalSourceFiles[specifier] = item.file;
+    input.importTargets[item.file] = {};
+  }
+  input.importTargets['experience.deal'] = Object.fromEntries(
+    Object.entries(staged.externals).map(([specifier, item]) => [specifier, item.file]));
+  const reply = run(input);
+  assert.equal(reply.stage, 'checked-artifacts', JSON.stringify(reply));
+  assert.deepEqual(reply.compilerFacts.imports, imports);
+  assert.ok(reply.artifacts.some(module => module.modulePath === 'experience'
+    && module.sourcePath === 'experience.js'));
+  const { entry } = artifactExports(reply);
+  assert.match(entry.bridgeSchemaDigest.$f(), /^[0-9a-f]{64}$/);
+});
 
 test('correlated checked artifacts execute genuine numeric checker exports, never admit', t => {
   const input = frozenInputs();

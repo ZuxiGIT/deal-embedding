@@ -18,7 +18,42 @@ import dependencies
 
 BUNDLES = ('controller', 'application', 'generation', 'logging', 'protocol')
 BINDINGS = ('sandbox', 'protocol-host', 'public-protocol', 'generation-session')
+# The frozen Android ExperienceCompiler.kt fixed external closure. This is
+# deliberately capability-free: dynamic provider declarations are not part of
+# this staging slice. File names are the exact project files Android writes.
+CHECKED_FORMAT = 'embedding-ohos-checked-inputs-v1'
+CHECKED_APPLICATION = {'module': 'experience', 'source': 'experience.deal', 'view': 'experience.dealui'}
+CHECKED_EXTERNALS = {
+    'embedding/graphics': ('embedding', 'api/graphics.d.deal', 'graphics.d.deal'),
+    'embedding/day': ('embedding', 'api/day.d.deal', 'day.d.deal'),
+    'embedding/probe': ('embedding', 'api/probe.d.deal', 'probe.d.deal'),
+    'embedding/session': ('embedding', 'core/host/session.d.deal', 'session.d.deal'),
+    'host/storage': ('ui', 'ui/host/storage.d.deal', 'storage.d.deal'),
+}
 HOST = re.compile(r'\$rt\.loadHost\(\$[A-Za-z0-9]+, (.*), "(embedding[^"]*)", ')
+
+
+def checked_inputs(stage, inventory, sources):
+    """Cross-link the fixed supplied-experience declarations with admission."""
+    checked = inventory.get('checkedInputs')
+    if not isinstance(checked, dict) or set(checked) != {'format', 'application', 'externals'}:
+        raise ValueError('Invalid checked input inventory')
+    if checked['format'] != CHECKED_FORMAT or checked['application'] != CHECKED_APPLICATION:
+        raise ValueError('Unsupported checked input identity')
+    externals = checked['externals']
+    if not isinstance(externals, dict) or set(externals) != set(CHECKED_EXTERNALS):
+        raise ValueError('Incomplete/unexpected checked external inventory')
+    files = set()
+    for specifier, (dependency, relative, filename) in CHECKED_EXTERNALS.items():
+        item = externals[specifier]
+        if (not isinstance(item, dict) or set(item) != {'path', 'file', 'source', 'sha256'}
+                or item['file'] != filename or item['path'] != 'checked-inputs/' + filename):
+            raise ValueError(f'Invalid checked external input: {specifier}')
+        if filename in files:
+            raise ValueError(f'Duplicate checked declaration file: {filename}')
+        files.add(filename)
+        item['sourceText'] = direct_source(stage, item, item['path'], sources,
+                                           dependency, relative)
 
 
 def stage_path(stage, relative):
@@ -235,6 +270,7 @@ def validate(stage):
         item = inventory['compileInputs'][key]
         item['sourceText'] = direct_source(stage, item, 'compile-inputs/' + key,
                                           sources, dependency, relative)
+    checked_inputs(stage, inventory, sources)
     # Evaluate only expressions re-extracted byte-for-byte from trusted compiler
     # output, validated against the same staged runtime. No application module
     # execution or native JSON parser is involved.
