@@ -17,9 +17,10 @@ import { compileProjectWithCheckpointJson } from './deal-compiler/project/compil
 import { ModuleRegistry, ProjectModuleInput } from './deal-compiler/project/registry';
 import { unconsumedPayload } from './PayloadConsumption';
 
-const APP_MODULE: string = 'app';
-const APP_FILE: string = 'app.deal';
-const UI_FILE: string = 'app.dealui';
+const APP_MODULE: string = 'experience';
+const APP_FILE: string = 'experience.deal';
+const UI_FILE: string = 'experience.dealui';
+const APP_SPECIFIER: string = './' + APP_MODULE;
 const ENTRY_MODULE: string = 'experience_entry';
 const ENTRY_FILE: string = 'experience_entry.deal';
 const PACK_SPECIFIER: string = './platform.dealui-pack';
@@ -284,7 +285,7 @@ function compileChecked(deal: string, dealui: string, inputsJson: string): strin
   for (const statement of entry.statements) {
     if (!(statement instanceof ImportDeclaration)) continue;
     const raw = statement.modulePath;
-    if (raw === './app') {
+    if (raw === APP_SPECIFIER) {
       entryTargets.set(raw, APP_FILE);
     } else {
       const file = externalFiles.get(raw);
@@ -294,7 +295,7 @@ function compileChecked(deal: string, dealui: string, inputsJson: string): strin
       entryTargets.set(raw, file);
     }
   }
-  if (!entryTargets.has('./app')) throw new Error('Missing generated application import');
+  if (!entryTargets.has(APP_SPECIFIER)) throw new Error('Missing generated application import');
   const entryResolver = new ModuleRegistry(projectInputs.concat([
     new ProjectModuleInput(ENTRY_MODULE, generated.source, ENTRY_FILE)
   ]), 'src', new ClosedModuleResolver(), null, null, false);

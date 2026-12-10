@@ -54,8 +54,8 @@ public class ManifestOracle {
     public static void main(String[] args) throws Exception {
         Path project = Path.of(args[0]);
         Path framework = Path.of(args[1]);
-        Path app = project.resolve("src/app.deal");
-        Path view = project.resolve("src/app.dealui");
+        Path app = project.resolve("src/experience.deal");
+        Path view = project.resolve("src/experience.dealui");
         Path packPath = project.resolve("src/platform.dealui-pack");
         var externals = new LinkedHashMap<String, String>();
         for (int i = 2; i < args.length; i += 2) {

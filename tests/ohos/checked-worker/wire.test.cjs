@@ -59,7 +59,8 @@ const { compileCandidateWire } = load('embedding/src/main/ets/CompileWorkerWire.
 const { rendererEventPayload } = load('embedding/src/main/ets/RendererEventPayload.ets');
 const [app, view] = read(path.join(root, 'tests/android/TargetTransportChecks.kt')).split('"""')
   .filter((_, i) => i === 1 || i === 3).map(text => text.trim() + '\n');
-const dealui = view.replace('"./experience"', '"./app"');
+// The frozen Android fixture already names its application module `experience`.
+const dealui = view;
 const effectView = dealui.replace('ui.NumberField(label:"Value",value:state.value,minimum:0,maximum:99,onChange:',
   'ui.Button(text:"Change",value:7,onClick:');
 const pack = read(path.join(root, 'ui/platform.dealui-pack'));
@@ -69,8 +70,8 @@ const framework = Object.fromEntries(fs.readdirSync(path.join(ui, 'ui')).filter(
   .sort().map(file => [file.slice(0, -5), read(path.join(ui, 'ui', file))]));
 
 function frozenInputs(source = app) {
-  const input = { modules: { app: source }, sourceFiles: { app: 'app.deal' }, externals: {},
-    externalSourceFiles: {}, frameworkModules: {}, importTargets: { 'app.deal': {} },
+  const input = { modules: { experience: source }, sourceFiles: { experience: 'experience.deal' }, externals: {},
+    externalSourceFiles: {}, frameworkModules: {}, importTargets: { 'experience.deal': {} },
     entryDeclarationSpecifiers: {}, pack };
   for (const [name, text] of Object.entries(framework)) {
     const file = `ui/${name}.deal`;
@@ -83,7 +84,7 @@ function frozenInputs(source = app) {
   return input;
 }
 
-function run(input, view = dealui, deal = input.modules.app, reqId = 'c41') {
+function run(input, view = dealui, deal = input.modules.experience, reqId = 'c41') {
   const request = JSON.stringify({ reqId, deal, dealui: view, assets: JSON.stringify(input) });
   const reply = JSON.parse(compileCheckedWorkerRequest(request));
   assert.deepEqual(Object.keys(reply), ['reqId', 'resultJson']);
@@ -119,7 +120,7 @@ function jvmFacts(t, input, view, payloadOnly = false) {
     externalArgs.push(specifier, declaration);
   }
   write('deal.json', JSON.stringify({ languageVersion: '1.6', backend: 'js', moduleRoots: ['src'], externals }));
-  write('src/app.dealui', view);
+  write('src/experience.dealui', view);
   write('src/platform.dealui-pack', input.pack);
   execFileSync('java', ['-Ddeal.home=' + deal, '-Dpayload.only=' + payloadOnly, '--class-path', classpath,
     path.join(__dirname, 'ManifestOracle.java'), project, path.join(project, 'src'), ...externalArgs],
@@ -173,7 +174,7 @@ function artifactContext(artifacts) {
 
 function loadArtifacts(artifacts) {
   const context = artifactContext(artifacts);
-  return context.dealLoad(context.factories, 'experience_entry.js', 'app.js');
+  return context.dealLoad(context.factories, 'experience_entry.js', 'experience.js');
 }
 
 function refused(reply, detail, reason = 'checked-compile-failed') {
@@ -201,7 +202,7 @@ export function applyCompletion(state: AppState, action: Completed): AppState {
   input.externals['embedding/graphics'] = graphics;
   input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
   input.entryDeclarationSpecifiers['contracts/graphics.d.deal'] = 'embedding/graphics';
-  input.importTargets['app.deal']['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.importTargets['experience.deal']['embedding/graphics'] = 'contracts/graphics.d.deal';
   input.importTargets['contracts/graphics.d.deal'] = {};
   return input;
 }
@@ -219,6 +220,7 @@ test('correlated checked artifacts execute genuine numeric checker exports, neve
   compareJvm(t, input, dealui, reply, entry);
   assert.deepEqual(reply.artifacts.map(m => m.modulePath).sort(),
     ['experience_entry', ...Object.keys(input.modules)].sort());
+  assert.ok(reply.artifacts.some(m => m.modulePath === 'experience' && m.sourcePath === 'experience.js'));
   const initial = entry.bridgeInitialState.$f();
   assert.equal(entry.checkHandlerCount.$f(), 1);
   const sample = entry.checkAction_0.$f();
@@ -242,7 +244,7 @@ function numericSessionFixture() {
     for (const name of ['checkpoint.js', 'session.js']) {
       vm.runInContext(read(path.join(ui, 'runtime-js', name)), context);
     }
-    const loaded = context.dealLoad(context.factories, 'experience_entry.js', 'app.js');
+    const loaded = context.dealLoad(context.factories, 'experience_entry.js', 'experience.js');
     context.restoredText = restored;
     context.loaded = loaded;
     return vm.runInContext('createDealUiSession(loaded.entry, loaded.rt, restoredText === null ? null : JSON.parse(restoredText), () => { throw Error("Unexpected effect"); }, loaded.checkpointSchema)', context);
@@ -448,10 +450,10 @@ test('compiled worker session bridges match the JVM session reference', t => {
 test('real external nominal completion uses selected declaration and application provider bytes', t => {
   const input = withGraphics();
   const key = 'ui.values';
-  input.modules.app = 'import * as fmt from "./ui/values";\n' + input.modules.app
+  input.modules.experience = 'import * as fmt from "./ui/values";\n' + input.modules.experience
     .replace('return {value: action.pointer.id};', 'return {value: action.pointer.id + fmt.addend()};');
   input.modules[key] += '\nexport function addend(): number { return 11; }\n';
-  input.importTargets['app.deal']['./ui/values'] = 'ui/values.deal';
+  input.importTargets['experience.deal']['./ui/values'] = 'ui/values.deal';
   const reply = run(input, effectView);
   const { entry } = artifactExports(reply);
   compareJvm(t, input, effectView, reply, entry);
@@ -476,7 +478,7 @@ export function change(state: AppState, action: Change): AppState { return {z:st
   input.externals['embedding/graphics'] = graphics;
   input.externalSourceFiles['embedding/graphics'] = 'contracts/graphics.d.deal';
   input.entryDeclarationSpecifiers['contracts/graphics.d.deal'] = 'embedding/graphics';
-  input.importTargets['app.deal'] = { './ui/values': 'ui/values.deal', 'embedding/graphics': 'contracts/graphics.d.deal' };
+  input.importTargets['experience.deal'] = { './ui/values': 'ui/values.deal', 'embedding/graphics': 'contracts/graphics.d.deal' };
   input.importTargets['contracts/graphics.d.deal'] = {};
   const base = run(input);
   const baseDigest = compareJvm(t, input, dealui, base, artifactExports(base).entry);
@@ -517,7 +519,7 @@ export function back(state: AppState, action: Back): AppState { return state; }
 `;
   const field = fields => `ui.NumberField(label:"Value",value:state.value,minimum:0,maximum:99,onChange:action app.Change {${fields}})`;
   const back = 'ui.BackHandler(onBack:action app.Back {})';
-  const head = 'import * as app from "./app";\nimport * as ui from "./platform.dealui-pack";\n';
+  const head = 'import * as app from "./experience";\nimport * as ui from "./platform.dealui-pack";\n';
   const rootView = body => '// @ui-root\nexport view Panel(state: app.AppState): View { ui.Column() { ' + body + ' ' + back + ' } }';
   const cases = [
     ['direct', field('value:payload'), '', true],
@@ -617,7 +619,7 @@ export function done(state: State, action: Done): State {return {n: 10};}
 export function failed(state: State, action: Failed): State {return {n: 99};}
 `;
   const customPack = 'export class Props {click: Action;}export component Button(props: Props): View {event click;}';
-  const viewFor = fields => 'import * as app from "./app";import * as ui from "./platform.dealui-pack";\n// @ui-root\nexport view Root(state: app.State): View {ui.Button(click: action app.Go {' + fields + '})}';
+  const viewFor = fields => 'import * as app from "./experience";import * as ui from "./platform.dealui-pack";\n// @ui-root\nexport view Root(state: app.State): View {ui.Button(click: action app.Go {' + fields + '})}';
   const fields = 'operation: "start", key: "x", delay: 0, mode: "replace"';
   const fixtures = [
     ['policy', policy, viewFor(fields), {policies:1, failures:0}],
@@ -645,7 +647,7 @@ test('relative nominal fields refuse digest generation with the relative worker 
     + '\nclass Private { row?: model.Row; }\n');
   input.modules.models = 'export class Row { value: number; }\n';
   input.sourceFiles.models = 'models.deal';
-  input.importTargets['app.deal']['./models'] = 'models.deal';
+  input.importTargets['experience.deal']['./models'] = 'models.deal';
   input.importTargets['models.deal'] = {};
   refused(run(input), /Bridge schema requires an absolute application path for relative nominal import: \.\/models/);
 });
@@ -707,10 +709,10 @@ test('rejects mismatched application/declaration identities and missing or surpl
   refused(run(input), /Entry declaration provider mismatch/);
   input.entryDeclarationSpecifiers = {};
   refused(run(input, effectView), /Missing nominal declaration/, 'ui-diagnostic-v3-unavailable');
-  input.importTargets['app.deal']['embedding/graphics'] = 'ui/core.deal';
+  input.importTargets['experience.deal']['embedding/graphics'] = 'ui/core.deal';
   refused(run(input), /Import provider mismatch/);
-  input.importTargets['app.deal']['embedding/graphics'] = 'contracts/graphics.d.deal';
-  input.importTargets['app.deal']['./unused'] = 'ui/core.deal';
+  input.importTargets['experience.deal']['embedding/graphics'] = 'contracts/graphics.d.deal';
+  input.importTargets['experience.deal']['./unused'] = 'ui/core.deal';
   refused(run(input), /Unused import selection/);
 });
 
@@ -723,7 +725,7 @@ test('no registry-only fallback or generated-entry dependency', () => {
   delete input.importTargets['contracts/graphics.d.deal'];
   refused(run(input), /Import provider mismatch/);
   const stale = frozenInputs('import * as gen from "./experience_entry";\n' + app);
-  stale.importTargets['app.deal']['./experience_entry'] = 'experience_entry.deal';
+  stale.importTargets['experience.deal']['./experience_entry'] = 'experience_entry.deal';
   refused(run(stale), /Import provider mismatch/);
   const legacyAssets = { pack, framework, hostDecls: { 'embedding/graphics': graphics }, std: {} };
   refused(run(legacyAssets, dealui, app), /Expected object: modules/);
@@ -740,7 +742,7 @@ test('preserves full source v3 diagnostics and refuses a strict UI error without
   assert.equal(Object.hasOwn(reply.diagnostics, 'truncated'), false);
   assert.equal(Object.hasOwn(reply, 'artifacts'), false);
   for (const diag of reply.diagnostics.diagnostics) {
-    assert.equal(reply.diagnostics.files[diag.range.file].file, 'app.deal');
+    assert.equal(reply.diagnostics.files[diag.range.file].file, 'experience.deal');
     assert.ok(diag.responsibility);
   }
   refused(run(frozenInputs(), dealui.replace('state.value', 'state.missing')),
@@ -756,13 +758,16 @@ test('bounds and invalid outer ids fail before compilation', () => {
 });
 
 test('legacy generation still runs independently without checked exports', () => {
-  const legacy = JSON.parse(compileCandidateWire(app, dealui,
+  // The legacy worker still owns its historical `app` identity. Adapt only
+  // this legacy control; checked inputs use the frozen `experience` identity.
+  const legacyDealui = dealui.replace('"./experience"', '"./app"');
+  const legacy = JSON.parse(compileCandidateWire(app, legacyDealui,
     JSON.stringify({ pack, framework, hostDecls: {}, std: {}, runtime })));
   assert.equal(legacy.stage, 'compiled');
   assert.equal(legacy.result.diagnostics.status, 'accepted');
   assert.equal(legacy.result.internalError, null);
   assert.doesNotMatch(legacy.result.source, /export function (?:check(?:HandlerCount|Action_)|bridgeSchemaDigest|bridgePayloadNumber|bridgeFrameVisibility|bridgeFrameSample)/);
-  const bad = JSON.parse(compileCandidateWire(app, dealui.replace('state.value', 'state.missing'),
+  const bad = JSON.parse(compileCandidateWire(app, legacyDealui.replace('state.value', 'state.missing'),
     JSON.stringify({ pack, framework, hostDecls: {}, std: {}, runtime })));
   assert.equal(bad.stage, 'ui-failed');
   assert.ok(bad.diagnostics.length > 0);
