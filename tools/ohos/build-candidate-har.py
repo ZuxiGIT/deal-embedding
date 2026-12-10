@@ -118,7 +118,7 @@ def inspect_har(project, artifact, provenance, stage):
     manifest = json.loads(files[resources + 'manifest.json'])
     if manifest['testOnly'] is not True or manifest['sourceProvenance'] != provenance:
         raise ValueError('HAR resource provenance mismatch')
-    expected_resources = {'bootstrap.html', 'protocol.js', 'session.js', 'adapter.js',
+    expected_resources = {'bootstrap.html', 'protocol.js', 'session.js', 'adapter.js', 'checkpoint.js',
                           'prop-constraints.json', 'card-profile.json', 'prop-declarations.json',
                           'text-pattern.js', 'renderer-admission.js'}
     if set(manifest['resources']) != expected_resources:
@@ -131,6 +131,11 @@ def inspect_har(project, artifact, provenance, stage):
     for name in ('text-pattern.js', 'renderer-admission.js'):
         if manifest['resources'][name] != provenance['inputs']['embedding']['files']['android/assets/embedding/bindings/' + name]:
             raise ValueError('HAR shared renderer binding provenance mismatch: ' + name)
+    # The shared Deal UI runtime scripts are packaged verbatim; checkpoint.js keeps
+    # Android's sandbox-evaluation ownership and is not part of RESOURCE_NAMES.
+    for name in ('session.js', 'checkpoint.js'):
+        if manifest['resources'][name] != provenance['inputs']['ui']['files']['runtime-js/' + name]:
+            raise ValueError('HAR shared runtime script provenance mismatch: ' + name)
     native = files['package/libs/arm64-v8a/libjsvmhost.so']
     if native[:4] != b'\x7fELF' or native[4:6] != b'\x02\x01' or int.from_bytes(native[18:20], 'little') != 183 or int.from_bytes(native[16:18], 'little') != 3:
         raise ValueError('Expected ARM64 shared object')

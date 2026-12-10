@@ -27,6 +27,10 @@ def main():
         protocol = (stage / 'Protocol.js').read_text()
         (raw / 'protocol.js').write_text('globalThis.ArkProtocol=(()=>{const exports={};\n' + protocol + '\nreturn exports;})();\n')
         shutil.copyfile(paths['ui'] / 'runtime-js/session.js', raw / 'session.js')
+        # Android packages this transport as embedding/bindings/checkpoint.js and
+        # SandboxProgram evaluates it as a raw script beside sandbox.js before the
+        # binding factories. It is sandbox input, never an exact-origin page resource.
+        shutil.copyfile(paths['ui'] / 'runtime-js/checkpoint.js', raw / 'checkpoint.js')
         for name in ('bootstrap.html', 'adapter.js'):
             shutil.copyfile(TOOLS / 'web' / name, raw / name)
         # The renderer input uses the same projections and validator as Android's

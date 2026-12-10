@@ -45,4 +45,10 @@ The current renderer migration targets the single pack-v2 contract used by Andro
 
 At the native callback boundary, `rendererEventPayload` converts finite numeric and Boolean values to the shared `string | null` dispatch payload. Strings (including already-encoded structured payloads) and null pass through unchanged. Slot selection, snapshot version, action acknowledgment and checked decoding remain the responsibility of the existing runtime and delivery mechanisms; the conversion helper does not establish any of them. This is the destination protocol for migrated callers, not a second event protocol or a fallback to the old transport.
 
+## Shared checkpoint transport (packaged, not wired)
+
+Preparation also packages the exact pinned `ui/runtime-js/checkpoint.js` as `generated/checkpoint.js` beside the shared `session.js`. Both files are copied byte for byte and hashed in `manifest.json`; their package hashes equal the pinned Deal UI source hashes. This mirrors frozen Android ownership: `build.sh` places the checkpoint transport next to the other embedding bindings, and `SandboxProgram` evaluates it as a raw script beside `sandbox.js` before the binding factories, so it defines the `createDealUiCheckpoint` global inside the isolate. It is **not** `RESOURCE_NAMES` and the ArkWeb `ResourceGate` does not admit it; `bootstrap.html` must not load it.
+
+This slice is packaging only. It does not add a checkpoint schema, saved-record identity, restored state, bootstrap record, native sandbox evaluation, or Session admission, and `session.js` is unchanged. A live integration commit must still supply the trusted identity/source/checkpoint codec and join the transport to the isolated preparation and activation lanes. `tests/ohos/checkpoint-resource.test.cjs` pins this packaging contract against prepared resources; it is not read by the library build.
+
 No live runtime compatibility claim is made for outstanding checker admission, full Deal UI parity, generation beyond the pre-checker lane, effects, or native numeric presentation.

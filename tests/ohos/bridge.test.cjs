@@ -55,5 +55,11 @@ test('neutral raw resources omit checked code, but the per-mount resource gate s
   for (const name of rendererNames) {
     assert.equal(gate.admit(api.ORIGIN + '/' + name, 'GET', false), null);
   }
-  assert.deepEqual(fs.readdirSync(raw).sort(), [...names, ...rendererNames, 'manifest.json'].sort());
+  // checkpoint.js is sandbox input (Android SandboxProgram evaluates it as a raw
+  // script), so it is packaged but never admitted to the exact-origin page.
+  assert.ok(!names.includes('checkpoint.js'));
+  assert.equal(gate.admit(api.ORIGIN + '/checkpoint.js', 'GET', false), null);
+  assert.equal(gate.admit(api.ORIGIN + '/checkpoint.js', 'GET', true), null);
+  assert.deepEqual(fs.readdirSync(raw).sort(),
+    [...names, ...rendererNames, 'checkpoint.js', 'manifest.json'].sort());
 });
