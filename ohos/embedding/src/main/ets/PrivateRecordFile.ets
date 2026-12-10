@@ -69,20 +69,33 @@ export class PrivateRecordFile {
     }
   }
 
-  // First persist only. This is deliberately NOT a restore, update or forget
-  // API. A later typed codec must validate existing bytes before any update.
-  // Reject rather than replace *any* existing destination, even identical bytes.
+  // First persist only. Reject rather than replace *any* existing
+  // destination, even identical bytes.
+  async create(value: ArrayBuffer): Promise<void> {
+    await this.publish(value, null);
+  }
+
+  // Replace the complete record, never merge or create it. The caller must
+  // validate the previously read bytes with its codec before requesting an
+  // update. Compare those exact bytes while holding the writer lock so a
+  // later version is not silently replaced. This is not a restore or forget API.
+  async replace(expected: ArrayBuffer, value: ArrayBuffer): Promise<void> {
+    await this.publish(value, expected);
+  }
+
   // Successful completion requires full write, fsync, close, rename and parent
   // directory sync. A failure after rename may leave a complete record; the
   // caller must report failure, not delete it or retry as a fresh start.
-  async create(value: ArrayBuffer): Promise<void> {
+  private async publish(value: ArrayBuffer, expected: ArrayBuffer | null): Promise<void> {
     try {
-      if (value.byteLength === 0 || value.byteLength > this.maximumBytes) {
+      if (value.byteLength === 0 || value.byteLength > this.maximumBytes ||
+        (expected !== null && expected.byteLength > this.maximumBytes)) {
         throw new PrivateRecordFailure('Invalid private record byte length');
       }
       // Copy before the first await so mutable caller buffers cannot alter
       // the content after the operation was admitted to this mechanism.
       const bytes: ArrayBuffer = value.slice(0);
+      const previous: ArrayBuffer | null = expected === null ? null : expected.slice(0);
       const parent: fs.Stat = await fs.lstat(this.directory);
       if (!parent.isDirectory()) throw new PrivateRecordFailure('Private record directory unavailable');
       const lock: fs.File = await fs.open(this.path + '.lock',
@@ -90,7 +103,23 @@ export class PrivateRecordFile {
       try {
         if (!(await fs.stat(lock.fd)).isFile()) throw new PrivateRecordFailure('Invalid private record lock');
         lock.tryLock(true);
-        if (await this.exists()) throw new PrivateRecordFailure('Private record already exists');
+        if (previous === null) {
+          if (await this.exists()) throw new PrivateRecordFailure('Private record already exists');
+        } else {
+          // Use the same bounded, byte-preserving read and file checks as
+          // restore. All cooperating writers share this lock.
+          const current: ArrayBuffer | null = await this.read();
+          if (current === null || current.byteLength !== previous.byteLength) {
+            throw new PrivateRecordFailure('Private record no longer matches expected bytes');
+          }
+          const actualBytes: Uint8Array = new Uint8Array(current);
+          const expectedBytes: Uint8Array = new Uint8Array(previous);
+          for (let i: number = 0; i < actualBytes.length; i++) {
+            if (actualBytes[i] !== expectedBytes[i]) {
+              throw new PrivateRecordFailure('Private record no longer matches expected bytes');
+            }
+          }
+        }
         const staging: string = await fs.mkdtemp(this.path + '.pending-XXXXXX');
         try {
           const temporary: string = staging + '/record';
@@ -103,9 +132,8 @@ export class PrivateRecordFile {
           } finally {
             await fs.close(file);
           }
-          // The unique staging directory resides on the same filesystem.
-          // Lock serializes the existence check and atomic publication; no
-          // competing writer using this mechanism can replace the record.
+          // Same-filesystem rename publishes the complete record at once.
+          // The lock keeps the destination precondition valid through rename.
           await fs.rename(temporary, this.path);
         } finally {
           // Only remove this attempt's unique temporary directory, never

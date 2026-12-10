@@ -193,6 +193,101 @@ test('two concurrent cooperating writers have exactly one successful publication
   assert.deepEqual(await f.make().read(), values[winner]);
 });
 
+test('replace publishes complete copied bytes durably and supports a later explicit update', async t => {
+  const f = fixture(t);
+  await f.make().create(original);
+  const expected = await f.make().read();
+  const replacement = bytes([1, 2, 3, 4]);
+  const input = replacement.slice(0);
+  f.events.length = 0;
+  const writing = f.make().replace(expected, input);
+  new Uint8Array(expected).fill(0);
+  new Uint8Array(input).fill(0);
+  await writing;
+  const sequence = ['lock', 'read', 'close-read', 'write', 'sync-write', 'close-write', 'rename', 'cleanup', 'sync-directory', 'close-directory', 'close-lock'];
+  let last = -1;
+  for (const step of sequence) {
+    const next = f.events.indexOf(step);
+    assert.ok(next > last, step); last = next;
+  }
+  assert.deepEqual(await f.make().read(), replacement);
+  await assert.rejects(f.make().create(original), failed);
+  await f.make().replace(replacement, original);
+  assert.deepEqual(await f.make().read(), original);
+  assert.deepEqual(fs.readdirSync(f.directory).sort(), [path.basename(f.destination), path.basename(f.destination) + '.lock']);
+});
+
+test('replace refuses missing or changed records without publishing', async t => {
+  const f = fixture(t);
+  const first = bytes([1, 2, 3]);
+  const second = bytes([1, 2, 4]);
+  await assert.rejects(f.make().replace(first, second), failed);
+  assert.equal(await f.make().read(), null);
+  assert.ok(!f.events.includes('stage'));
+  await f.make().create(first);
+  await f.make().replace(first, second);
+  f.events.length = 0;
+  await assert.rejects(f.make().replace(first, original), failed);
+  assert.deepEqual(await f.make().read(), second);
+  assert.ok(!f.events.includes('stage'));
+});
+
+test('replace preserves record on invalid byte bounds and incomplete reads or writes', async t => {
+  const f = fixture(t, 4);
+  const first = bytes([1, 2, 3, 4]);
+  const second = bytes([5, 6, 7]);
+  await f.make().create(first);
+  await assert.rejects(f.make().replace(first, original), failed);
+  await assert.rejects(f.make().replace(first, bytes([])), failed);
+  await assert.rejects(f.make().replace(original, second), failed);
+  f.shortWrite();
+  await assert.rejects(f.make().replace(first, second), failed);
+  assert.deepEqual(await f.make().read(), first);
+  f.shortRead();
+  await assert.rejects(f.make().replace(first, second), failed);
+  assert.deepEqual(fs.readFileSync(f.destination), Buffer.from(first));
+});
+
+for (const operation of ['open-read', 'read', 'close-read', 'write', 'sync-write', 'rename']) {
+  test('replace failure before publication at ' + operation + ' preserves previous bytes', async t => {
+    const f = fixture(t);
+    await f.make().create(original);
+    const replacement = bytes([1, 2, 3]);
+    f.fault(operation);
+    await assert.rejects(f.make().replace(original, replacement), failed);
+    f.fault('');
+    assert.deepEqual(await f.make().read(), original);
+    await f.make().replace(original, replacement);
+    assert.deepEqual(await f.make().read(), replacement);
+  });
+}
+
+for (const operation of ['sync-directory', 'close-lock']) {
+  test('replace failure after publication at ' + operation + ' does not confirm or delete the record', async t => {
+    const f = fixture(t);
+    await f.make().create(original);
+    const replacement = bytes([1, 2, 3]);
+    f.fault(operation);
+    await assert.rejects(f.make().replace(original, replacement), failed);
+    f.fault('');
+    assert.deepEqual(await f.make().read(), replacement);
+    await assert.rejects(f.make().replace(original, replacement), failed);
+    await assert.rejects(f.make().create(original), failed);
+    assert.deepEqual(await f.make().read(), replacement);
+  });
+}
+
+test('replace from two cooperating writers with the same previous bytes confirms only one update', async t => {
+  const f = fixture(t);
+  await f.make().create(original);
+  const values = [bytes([1, 2, 3]), bytes([4, 5, 6])];
+  const results = await Promise.allSettled(values.map(value => f.make().replace(original, value)));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  const winner = results.findIndex(result => result.status === 'fulfilled');
+  assert.ok(failed(results[1 - winner].reason));
+  assert.deepEqual(await f.make().read(), values[winner]);
+});
+
 test('orphan staging is retained, never adopted as a saved record or deleted by another attempt', async t => {
   const f = fixture(t);
   const orphan = fs.mkdtempSync(f.destination + '.pending-');
