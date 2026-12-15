@@ -30,7 +30,7 @@ function compileController({ compiler, embedding, ui, revisions, testFile }) {
   for (const file of ['arkts/host-loader.cjs', 'arkts/host-run.cjs', 'arkts/host-publication.cjs']) {
     source(path.join(compiler, file));
   }
-  source(path.join(embedding, 'docs/spec-v0.8.md'));
+  source(path.join(embedding, 'docs/spec-v0.9.md'));
   source(__filename);
   source(testFile);
   const project = path.join(stage, 'project');

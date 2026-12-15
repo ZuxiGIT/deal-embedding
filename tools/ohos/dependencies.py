@@ -31,7 +31,7 @@ def source_manifest(paths):
         if Path(os.fsdecode(git(checkout, 'rev-parse', '--show-toplevel')).strip()).resolve() != checkout:
             raise ValueError(f'{name}: not a checkout root')
         # Only library inputs, never application/test files from this repository.
-        scope = ('core', 'api', 'ui', 'docs/spec-v0.8.md', 'dependencies.lock.json', 'ohos',
+        scope = ('core', 'api', 'ui', 'docs/spec-v0.9.md', 'dependencies.lock.json', 'ohos',
                  'tools/ohos', 'tools/controller-mechanisms.d.deal', 'tools/application-consumer.deal',
                  'tools/pack-conformance.py', 'tools/ui-vocabulary.json',
                  *('android/assets/embedding/bindings/' + name + '.js'

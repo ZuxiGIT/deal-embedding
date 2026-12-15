@@ -13,27 +13,26 @@ function between(text, from, until) {
   return text.slice(start, end) + '\n';
 }
 function guidanceTexts() {
-  const spec = read(path.join(embedding, 'docs/spec-v0.8.md'));
+  const spec = read(path.join(embedding, 'docs/spec-v0.9.md'));
   const language = read(path.join(deal, 'docs/spec-v1.6.md'));
   const section = (from, until) => between(spec, from, until);
   return {
     specification: spec,
-    planningSpecification: section('## Generation schemas\n', '```text\nSelectionQuestion')
-      + section('### Action argument bindings\n', '### Action descriptors\n')
-      + section('## Discovery and intent preservation\n', '## Generation schemas\n')
-      + section('Explicit free drawing or motion permits', '## Fragments and deterministic assembly\n'),
-    selectionSpecification: section('```text\nSelectionQuestion', '### Action argument bindings\n'),
-    writingSpecification: section('## Custom writing and recovery\n', 'Lookup missing needs concurrently')
-      + section('Each authoritative field has one owner', 'Plan dependencies retain intent')
+    planningSpecification: section('## Discovery and intent preservation\n', '### Action descriptors\n')
+      + section('### Human questions\n', '### Decisions\n')
+      + section('### Target\n', '## Fragments and deterministic assembly\n'),
+    selectionSpecification: section('### Decisions\n', '### Target\n'),
+    writingSpecification: section('### Writing\n', '### Coverage and recovery\n')
+      + section('Each authoritative field has one owner', 'Assembly:\n')
       + section('Composer emits pure `recompute', 'Composer wiring:')
       + section('Transitive AST, import and borrow analysis', '| Composer part |')
       + section('## Execution and provider workflows\n', 'Require host-configured finite positive deadlines')
-      + section('### Constructive calculations\n', '## Custom writing and recovery\n')
+      + section('### Constructive calculations\n', '## Writing, coverage and recovery\n')
       + section('TextField feedback never replaces', '## Source, checking and observation\n')
       + section('### Source edits\n', '### Structural editing\n'),
     language: between(language, '### String escapes and Unicode\n', '### Numbers\n')
       + between(language, '### Semicolon rules\n', '## Type system\n')
-      + between(language, '### Narrowing and checked assertions\n', '### Equality and comparison operand rules\n')
+      + between(language, '## Type system\n', '### Equality and comparison operand rules\n')
       + between(language, '## Classes\n', '## Functions\n')
       + between(language, '## Functions\n', '## Records\n')
       + between(language, '## Records\n', '## Arrays\n')
@@ -64,7 +63,10 @@ function prepareProject(stage) {
   const src = path.join(project, 'src');
   const inputs = [];
   const copy = (source, relative) => copyInput(source, path.join(src, relative), inputs);
-  for (const name of fs.readdirSync(path.join(embedding, 'core')).filter(n => n.endsWith('.deal')).sort()) {
+  // Guidance is generated below from the pinned specs and pack. Ignore any
+  // in-tree copy left by the JVM build; it is not a packaging input.
+  for (const name of fs.readdirSync(path.join(embedding, 'core'))
+    .filter(n => n.endsWith('.deal') && n !== 'generation-guidance.generated.deal').sort()) {
     copy(path.join(embedding, 'core', name), name);
   }
   for (const name of fs.readdirSync(path.join(ui, 'ui')).filter(n => n.endsWith('.deal')).sort()) {
@@ -85,7 +87,7 @@ function prepareProject(stage) {
     .join('\n') + '\nexport function main(): void { return; }\n');
   write(path.join(project, 'deal.json'), JSON.stringify({ languageVersion: '1.6', backend: 'js',
     moduleRoots: ['src'], externals }, null, 2));
-  for (const source of [path.join(embedding, 'docs/spec-v0.8.md'), path.join(deal, 'docs/spec-v1.6.md'),
+  for (const source of [path.join(embedding, 'docs/spec-v0.9.md'), path.join(deal, 'docs/spec-v1.6.md'),
     path.join(embedding, 'ui/platform.dealui-pack')]) {
     inputs.push({ source, sha256: sha256(fs.readFileSync(source)) });
   }
