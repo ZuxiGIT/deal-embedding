@@ -24,6 +24,13 @@ const EXTERNALS = Object.freeze([
   Object.freeze({ specifier: 'host/storage', file: 'storage.d.deal',
     dependency: 'ui', source: 'ui/host/storage.d.deal' }),
 ]);
+// Fixed implementation supplied to checked compilation. The composer imports
+// this identity even when no provider is granted, so it is staged from its
+// canonical source with the same provenance as the declaration closure.
+const IMPLEMENTATIONS = Object.freeze([
+  Object.freeze({ identity: 'embedding.policy', file: 'embedding/policy.deal',
+    dependency: 'embedding', source: 'core/embedding-policy.deal' }),
+]);
 
 function sha256(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
@@ -44,7 +51,19 @@ function stage(target, roots) {
       path: relative, file: item.file, source, sha256: sha256(bytes),
     };
   }
-  return { format: FORMAT, application: { ...APPLICATION }, externals };
+  const implementations = {};
+  for (const item of IMPLEMENTATIONS) {
+    const source = path.join(roots[item.dependency], item.source);
+    const bytes = fs.readFileSync(source);
+    const relative = 'checked-inputs/' + item.file;
+    const staged = path.join(target, relative);
+    fs.mkdirSync(path.dirname(staged), { recursive: true });
+    fs.writeFileSync(staged, bytes);
+    implementations[item.identity] = {
+      path: relative, file: item.file, source, sha256: sha256(bytes),
+    };
+  }
+  return { format: FORMAT, application: { ...APPLICATION }, externals, implementations };
 }
 
-module.exports = { FORMAT, APPLICATION, EXTERNALS, sha256, stage };
+module.exports = { FORMAT, APPLICATION, EXTERNALS, IMPLEMENTATIONS, sha256, stage };

@@ -16,6 +16,8 @@ export const CHECKED_APPLICATION_FILE: string = 'experience.deal';
 export const CHECKED_APPLICATION_VIEW: string = 'experience.dealui';
 const MAX_UNITS: number = 64;
 const PROJECT_DECLARATION: RegExp = /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*\.d\.deal$/;
+const PROJECT_IMPLEMENTATION: RegExp = /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*\.deal$/;
+const IMPLEMENTATION_IDENTITY: RegExp = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
 const FRAMEWORK_NAME: RegExp = /^[A-Za-z0-9_.-]+$/;
 
 function objectValue(value: Object | null, label: string): Record<string, Object | null> {
@@ -40,12 +42,19 @@ function requiredString(object: Record<string, Object | null>, key: string, labe
 }
 
 function pathPartsAreSafe(file: string): boolean {
-  if (!PROJECT_DECLARATION.test(file)) return false;
   const parts = file.split('/');
   for (let i = 0; i < parts.length; i++) {
     if (parts[i] === '.' || parts[i] === '..') return false;
   }
   return true;
+}
+
+function declarationPathIsSafe(file: string): boolean {
+  return PROJECT_DECLARATION.test(file) && pathPartsAreSafe(file);
+}
+
+function implementationPathIsSafe(file: string): boolean {
+  return PROJECT_IMPLEMENTATION.test(file) && !file.endsWith('.d.deal') && pathPartsAreSafe(file);
 }
 
 function recordOf<T>(entries: Map<string, T>): Record<string, T> {
@@ -70,10 +79,15 @@ function nestedRecord(entries: Map<string, Map<string, string>>): Record<string,
 class CheckedInputs {
   readonly declarations: Map<string, string>;
   readonly files: Map<string, string>;
+  readonly implementations: Map<string, string>;
+  readonly implementationFiles: Map<string, string>;
 
-  constructor(declarations: Map<string, string>, files: Map<string, string>) {
+  constructor(declarations: Map<string, string>, files: Map<string, string>,
+              implementations: Map<string, string>, implementationFiles: Map<string, string>) {
     this.declarations = declarations;
     this.files = files;
+    this.implementations = implementations;
+    this.implementationFiles = implementationFiles;
   }
 }
 
@@ -108,7 +122,7 @@ class ImportSelection {
 
 function readCheckedInputs(text: string): CheckedInputs {
   const root = objectValue(JSON.parse(text) as Object | null, 'checked inputs');
-  exactKeys(root, ['application', 'externals', 'format'], 'checked inputs');
+  exactKeys(root, ['application', 'externals', 'format', 'implementations'], 'checked inputs');
   if (root['format'] !== CHECKED_INPUTS_FORMAT) throw new Error('Unsupported checked input format');
   const application = objectValue(root['application'], 'checked application');
   exactKeys(application, ['module', 'source', 'view'], 'checked application');
@@ -131,7 +145,7 @@ function readCheckedInputs(text: string): CheckedInputs {
     requiredString(item, 'path', 'checked declaration path');
     requiredString(item, 'sha256', 'checked declaration digest');
     const source = requiredString(item, 'sourceText', 'checked declaration source');
-    if (!pathPartsAreSafe(file) || usedFiles.has(file)) {
+    if (!declarationPathIsSafe(file) || usedFiles.has(file)) {
       throw new Error('Unsupported checked declaration file: ' + file);
     }
     usedFiles.add(file);
@@ -139,7 +153,28 @@ function readCheckedInputs(text: string): CheckedInputs {
     files.set(specifier, file);
   }
   if (declarations.size === 0) throw new Error('Missing checked declaration closure');
-  return new CheckedInputs(declarations, files);
+  const suppliedImplementations = objectValue(root['implementations'], 'checked implementations');
+  const implementations = new Map<string, string>();
+  const implementationFiles = new Map<string, string>();
+  for (const identity of Object.keys(suppliedImplementations)) {
+    if (!IMPLEMENTATION_IDENTITY.test(identity) || declarations.has(identity)) {
+      throw new Error('Unsupported checked implementation identity: ' + identity);
+    }
+    const item = objectValue(suppliedImplementations[identity], 'checked implementation ' + identity);
+    exactKeys(item, ['file', 'path', 'sha256', 'sourceText'], 'checked implementation ' + identity);
+    const file = requiredString(item, 'file', 'checked implementation file');
+    requiredString(item, 'path', 'checked implementation path');
+    requiredString(item, 'sha256', 'checked implementation digest');
+    const source = requiredString(item, 'sourceText', 'checked implementation source');
+    if (!implementationPathIsSafe(file) || usedFiles.has(file)) {
+      throw new Error('Unsupported checked implementation file: ' + file);
+    }
+    usedFiles.add(file);
+    implementations.set(identity, source);
+    implementationFiles.set(identity, file);
+  }
+  if (implementations.size === 0) throw new Error('Missing checked implementation closure');
+  return new CheckedInputs(declarations, files, implementations, implementationFiles);
 }
 
 function readCompileAssets(text: string): CompileAssets {
@@ -225,25 +260,43 @@ export function buildCheckedWorkerInputs(checkedInputsJson: string, compileAsset
   }
   const checked = readCheckedInputs(checkedInputsJson);
   const assets = readCompileAssets(compileAssetsJson);
-  if (1 + assets.framework.size + checked.declarations.size > MAX_UNITS) {
+  if (1 + assets.framework.size + checked.declarations.size + checked.implementations.size > MAX_UNITS) {
     throw new Error('Checked worker unit inventory exceeds limit');
   }
 
   const frameworkFiles = new Map<string, string>();
   const implementationFiles = new Map<string, string>();
   const implementationInputs: ProjectModuleInput[] = [];
+  const usedFiles = new Set<string>();
   implementationFiles.set(CHECKED_APPLICATION_MODULE, CHECKED_APPLICATION_FILE);
+  usedFiles.add(CHECKED_APPLICATION_FILE);
+  checked.files.forEach((file: string) => {
+    if (usedFiles.has(file)) throw new Error('Unsupported checked file: ' + file);
+    usedFiles.add(file);
+  });
   implementationInputs.push(new ProjectModuleInput(CHECKED_APPLICATION_MODULE,
     UiChecker.parserSource(deal), CHECKED_APPLICATION_FILE));
+  checked.implementations.forEach((source: string, identity: string) => {
+    const file = checked.implementationFiles.get(identity) as string;
+    if (identity === CHECKED_APPLICATION_MODULE || implementationFiles.has(identity)
+        || checked.declarations.has(identity) || usedFiles.has(file)
+        || file === CHECKED_APPLICATION_FILE) {
+      throw new Error('Unsupported checked implementation unit: ' + identity);
+    }
+    implementationFiles.set(identity, file);
+    usedFiles.add(file);
+    implementationInputs.push(new ProjectModuleInput(identity, UiChecker.parserSource(source), file));
+  });
   assets.framework.forEach((source: string, name: string) => {
     const file = 'ui/' + name + '.deal';
     const provider = 'ui.' + name;
     if (file === CHECKED_APPLICATION_FILE || implementationFiles.has(provider)
-        || frameworkFiles.has(name)) {
+        || frameworkFiles.has(name) || usedFiles.has(file)) {
       throw new Error('Unsupported framework unit: ' + name);
     }
     implementationFiles.set(provider, file);
     frameworkFiles.set(name, file);
+    usedFiles.add(file);
     implementationInputs.push(new ProjectModuleInput(provider, UiChecker.parserSource(source), file));
   });
   const resolver = new ModuleRegistry(implementationInputs, 'src',
@@ -254,6 +307,10 @@ export function buildCheckedWorkerInputs(checkedInputsJson: string, compileAsset
   addImportTargets(selection, CHECKED_APPLICATION_FILE, CHECKED_APPLICATION_MODULE, deal, false);
   frameworkFiles.forEach((file: string, name: string) => {
     addImportTargets(selection, file, 'ui.' + name, assets.framework.get(name) as string, false);
+  });
+  checked.implementations.forEach((source: string, identity: string) => {
+    addImportTargets(selection, checked.implementationFiles.get(identity) as string,
+      identity, source, false);
   });
   checked.declarations.forEach((source: string, specifier: string) => {
     addImportTargets(selection, checked.files.get(specifier) as string, specifier, source, true);
@@ -266,6 +323,10 @@ export function buildCheckedWorkerInputs(checkedInputsJson: string, compileAsset
   frameworkFiles.forEach((file: string, name: string) => {
     modules.set('ui.' + name, assets.framework.get(name) as string);
     sourceFiles.set('ui.' + name, file);
+  });
+  checked.implementations.forEach((source: string, identity: string) => {
+    modules.set(identity, source);
+    sourceFiles.set(identity, checked.implementationFiles.get(identity) as string);
   });
   // The generated entry may construct a host nominal declared by any supplied
   // declaration. Unused entries create no import; used ones need the exact

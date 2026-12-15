@@ -34,13 +34,18 @@ CHECKED_EXTERNALS = {
     'embedding/session': ('embedding', 'core/host/session.d.deal', 'session.d.deal'),
     'host/storage': ('ui', 'ui/host/storage.d.deal', 'storage.d.deal'),
 }
+# The canonical implementation the composer imports even without providers.
+CHECKED_IMPLEMENTATIONS = {
+    'embedding.policy': ('embedding', 'core/embedding-policy.deal', 'embedding/policy.deal'),
+}
 HOST = re.compile(r'\$rt\.loadHost\(\$[A-Za-z0-9]+, (.*), "(embedding[^"]*)", ')
 
 
 def checked_inputs(stage, inventory, sources):
-    """Cross-link the fixed supplied-experience declarations with admission."""
+    """Cross-link the fixed supplied-experience declarations and implementation with admission."""
     checked = inventory.get('checkedInputs')
-    if not isinstance(checked, dict) or set(checked) != {'format', 'application', 'externals'}:
+    if (not isinstance(checked, dict)
+            or set(checked) != {'format', 'application', 'externals', 'implementations'}):
         raise ValueError('Invalid checked input inventory')
     if checked['format'] != CHECKED_FORMAT or checked['application'] != CHECKED_APPLICATION:
         raise ValueError('Unsupported checked input identity')
@@ -58,10 +63,23 @@ def checked_inputs(stage, inventory, sources):
         files.add(filename)
         item['sourceText'] = direct_source(stage, item, item['path'], sources,
                                            dependency, relative)
+    implementations = checked['implementations']
+    if not isinstance(implementations, dict) or set(implementations) != set(CHECKED_IMPLEMENTATIONS):
+        raise ValueError('Incomplete/unexpected checked implementation inventory')
+    for identity, (dependency, relative, filename) in CHECKED_IMPLEMENTATIONS.items():
+        item = implementations[identity]
+        if (not isinstance(item, dict) or set(item) != {'path', 'file', 'source', 'sha256'}
+                or item['file'] != filename or item['path'] != 'checked-inputs/' + filename):
+            raise ValueError(f'Invalid checked implementation input: {identity}')
+        if filename in files:
+            raise ValueError(f'Duplicate checked implementation file: {filename}')
+        files.add(filename)
+        item['sourceText'] = direct_source(stage, item, item['path'], sources,
+                                           dependency, relative)
 
 
 def checked_bundle(checked):
-    """Exact fixed identity/declaration bytes for the native checked-input accessor.
+    """Exact fixed identity/declaration/implementation bytes for the native checked-input accessor.
 
     This is deliberately separate from the legacy compile_assets shape: it
     carries no application source, host declarations or provider policy.
@@ -77,6 +95,15 @@ def checked_bundle(checked):
                 'sourceText': item['sourceText'],
             }
             for specifier, item in sorted(checked['externals'].items())
+        },
+        'implementations': {
+            identity: {
+                'file': item['file'],
+                'path': item['path'],
+                'sha256': item['sha256'],
+                'sourceText': item['sourceText'],
+            }
+            for identity, item in sorted(checked['implementations'].items())
         },
     }
 

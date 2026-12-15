@@ -9,7 +9,7 @@ const test = require('node:test');
 const { spawnSync } = require('node:child_process');
 const { build } = require('../../tools/ohos/build-native.cjs');
 const { sha256 } = require('../../tools/ohos/native-packaging.cjs');
-const { EXTERNALS } = require('../../tools/ohos/checked-inputs.cjs');
+const { EXTERNALS, IMPLEMENTATIONS } = require('../../tools/ohos/checked-inputs.cjs');
 assert.equal(process.env.DEAL_NATIVE_TEST_MODE, 'local-candidate');
 const stage = build();
 const inventory = JSON.parse(fs.readFileSync(path.join(stage, 'inventory.json')));
@@ -91,11 +91,22 @@ test('staged checked inputs preserve the frozen Android fixed declaration identi
     assert.equal(sha256(staged), record.sha256, item.specifier);
     assert.deepEqual(staged, fs.readFileSync(record.source), item.specifier);
   }
+  assert.deepEqual(Object.keys(inventory.checkedInputs.implementations).sort(),
+    IMPLEMENTATIONS.map(item => item.identity).sort());
+  for (const item of IMPLEMENTATIONS) {
+    const record = inventory.checkedInputs.implementations[item.identity];
+    assert.equal(record.file, item.file);
+    assert.equal(record.path, 'checked-inputs/' + item.file);
+    assert.equal(record.source, path.join(path.resolve(__dirname, '../..'), item.source));
+    const staged = fs.readFileSync(path.join(stage, record.path));
+    assert.equal(sha256(staged), record.sha256, item.identity);
+    assert.deepEqual(staged, fs.readFileSync(record.source), item.identity);
+  }
 });
 
 test('native checked-input bundle preserves the exact admitted identity and declaration bytes', () => {
   const checked = JSON.parse(constant('checked_inputs'));
-  assert.deepEqual(Object.keys(checked).sort(), ['application', 'externals', 'format']);
+  assert.deepEqual(Object.keys(checked).sort(), ['application', 'externals', 'format', 'implementations']);
   assert.equal(checked.format, inventory.checkedInputs.format);
   assert.deepEqual(checked.application, inventory.checkedInputs.application);
   assert.deepEqual(Object.keys(checked.externals), Object.keys(inventory.checkedInputs.externals).sort());
@@ -108,6 +119,18 @@ test('native checked-input bundle preserves the exact admitted identity and decl
     const staged = fs.readFileSync(path.join(stage, record.path));
     assert.deepEqual(Buffer.from(item.sourceText, 'utf8'), staged, specifier);
     assert.equal(sha256(Buffer.from(item.sourceText, 'utf8')), record.sha256, specifier);
+  }
+  assert.deepEqual(Object.keys(checked.implementations),
+    Object.keys(inventory.checkedInputs.implementations).sort());
+  for (const [identity, item] of Object.entries(checked.implementations)) {
+    const record = inventory.checkedInputs.implementations[identity];
+    assert.deepEqual(Object.keys(item).sort(), ['file', 'path', 'sha256', 'sourceText']);
+    assert.equal(item.file, record.file);
+    assert.equal(item.path, record.path);
+    assert.equal(item.sha256, record.sha256);
+    const staged = fs.readFileSync(path.join(stage, record.path));
+    assert.deepEqual(Buffer.from(item.sourceText, 'utf8'), staged, identity);
+    assert.equal(sha256(Buffer.from(item.sourceText, 'utf8')), record.sha256, identity);
   }
   // The legacy consumer input shape remains unchanged and contains no checked
   // input, application source or provider declarations.
@@ -250,6 +273,25 @@ for (const [label, change, diagnostic] of [
   }, /Direct source provenance mismatch/],
   ['wrong declaration source path with same bytes', inv => {
     inv.checkedInputs.externals['embedding/day'].source =
+      inv.checkedInputs.externals['embedding/graphics'].source;
+  }, /Direct source provenance mismatch/],
+  ['missing fixed implementation', inv => { delete inv.checkedInputs.implementations['embedding.policy']; },
+    /Incomplete\/unexpected checked implementation inventory/],
+  ['unexpected fixed implementation', inv => {
+    inv.checkedInputs.implementations['embedding/extra'] =
+      inv.checkedInputs.implementations['embedding.policy'];
+  }, /Incomplete\/unexpected checked implementation inventory/],
+  ['wrong fixed implementation file', inv => {
+    inv.checkedInputs.implementations['embedding.policy'].file = 'embedding/other.deal';
+  }, /Invalid checked implementation input/],
+  ['changed implementation with updated self hash', (inv, copy) => {
+    const item = inv.checkedInputs.implementations['embedding.policy'];
+    const file = path.join(copy, item.path);
+    fs.appendFileSync(file, '\n// changed implementation\n');
+    item.sha256 = sha256(fs.readFileSync(file));
+  }, /Direct source provenance mismatch/],
+  ['wrong implementation source path with same bytes', inv => {
+    inv.checkedInputs.implementations['embedding.policy'].source =
       inv.checkedInputs.externals['embedding/graphics'].source;
   }, /Direct source provenance mismatch/],
 ]) test('checked input identity/provenance preserves the header: ' + label, () => {

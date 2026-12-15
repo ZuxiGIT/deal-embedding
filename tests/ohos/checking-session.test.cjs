@@ -103,6 +103,9 @@ const assets = JSON.stringify({runtime, framework, pack:itemBytes(inventory.comp
 const checked = JSON.stringify({...inventory.checkedInputs, externals:Object.fromEntries(
   Object.entries(inventory.checkedInputs.externals).map(([id, item]) => [id, {
     file:item.file, path:item.path, sha256:item.sha256, sourceText:itemBytes(item)
+  }])), implementations:Object.fromEntries(
+  Object.entries(inventory.checkedInputs.implementations).map(([id, item]) => [id, {
+    file:item.file, path:item.path, sha256:item.sha256, sourceText:itemBytes(item)
   }]))});
 const renderer = require('../tools/fixtures/renderer-contract.js')('screen');
 const projections = new Map([

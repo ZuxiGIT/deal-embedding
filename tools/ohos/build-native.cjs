@@ -73,7 +73,8 @@ function build() {
     for (const input of inputs) {
       if (sha256(fs.readFileSync(input.source)) !== input.sha256) throw Error('Input changed during staging: ' + input.source);
     }
-    for (const item of Object.values(checkedInputs.externals)) {
+    for (const item of [...Object.values(checkedInputs.externals),
+      ...Object.values(checkedInputs.implementations)]) {
       if (sha256(fs.readFileSync(item.source)) !== item.sha256
           || sha256(fs.readFileSync(path.join(stage, item.path))) !== item.sha256) {
         throw Error('Checked input changed during staging: ' + item.source);

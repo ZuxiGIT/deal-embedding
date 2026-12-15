@@ -10,7 +10,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { EXTERNALS } = require('../../../tools/ohos/checked-inputs.cjs');
+const { EXTERNALS, IMPLEMENTATIONS } = require('../../../tools/ohos/checked-inputs.cjs');
 
 assert.equal(process.env.DEAL_NATIVE_TEST_MODE, 'local-candidate');
 const { DEAL_NATIVE_COMPILER_ROOT: deal, DEAL_NATIVE_UI_ROOT: ui,
@@ -70,6 +70,7 @@ const compileAssets = JSON.parse(compileAssetsText);
 assert.equal(checkedInputs.format, 'embedding-ohos-checked-inputs-v1');
 assert.deepEqual(checkedInputs.application,
   { module: 'experience', source: 'experience.deal', view: 'experience.dealui' });
+assert.deepEqual(Object.keys(checkedInputs).sort(), ['application', 'externals', 'format', 'implementations']);
 assert.deepEqual(Object.keys(JSON.parse(packagedCompileAssetsText)).sort(),
   ['framework', 'pack', 'runtime', 'std']);
 assert.deepEqual(Object.keys(compileAssets).sort(),
@@ -96,6 +97,17 @@ for (const item of EXTERNALS) {
     item.specifier);
   assert.equal(createHash('sha256').update(Buffer.from(record.sourceText, 'utf8')).digest('hex'),
     record.sha256, item.specifier);
+}
+assert.deepEqual(Object.keys(checkedInputs.implementations).sort(),
+  IMPLEMENTATIONS.map(item => item.identity).sort());
+for (const item of IMPLEMENTATIONS) {
+  const record = checkedInputs.implementations[item.identity];
+  assert.ok(record, item.identity);
+  assert.equal(record.file, item.file, item.identity);
+  assert.equal(record.path, 'checked-inputs/' + item.file, item.identity);
+  assert.equal(record.sourceText, read(path.join(root, item.source)), item.identity);
+  assert.equal(createHash('sha256').update(Buffer.from(record.sourceText, 'utf8')).digest('hex'),
+    record.sha256, item.identity);
 }
 
 const { transpileSource } = require(path.join(deal, 'arkts/host-loader.cjs'));
@@ -211,6 +223,14 @@ test('bounded helper consumes packaged checked inputs and matches frozen JVM num
     assert.equal(assets.entryDeclarationSpecifiers[item.file], specifier, specifier);
     assert.deepEqual(assets.importTargets[item.file], {}, specifier);
   }
+  for (const [identity, item] of Object.entries(checkedInputs.implementations)) {
+    assert.equal(assets.modules[identity], item.sourceText, identity);
+    assert.equal(assets.sourceFiles[identity], item.file, identity);
+    assert.equal(Object.hasOwn(assets.frameworkModules, identity), false, identity);
+    assert.equal(Object.hasOwn(assets.externals, identity), false, identity);
+    assert.equal(Object.hasOwn(assets.entryDeclarationSpecifiers, item.file), false, identity);
+    assert.deepEqual(assets.importTargets[item.file], {}, identity);
+  }
 
   const result = run(assetsText, app);
   assert.deepEqual(result.compilerFacts.imports, []);
@@ -241,6 +261,30 @@ test('bounded helper selects every fixed external import without guessing', () =
   const result = run(assetsText, source);
   assert.deepEqual(result.compilerFacts.imports, specifiers);
   checkedArtifacts(result);
+});
+
+test('bounded helper resolves the canonical embedding policy implementation exactly', () => {
+  const policy = checkedInputs.implementations['embedding.policy'];
+  assert.equal(policy.file, 'embedding/policy.deal');
+  const source = 'import * as executionPolicy from "embedding/policy";\n' + app.replace(
+    'return {value:action.value};',
+    'return {value:executionPolicy.canAdmit("idle", true, action.value >= 0) ? action.value : state.value};');
+  const assetsText = buildCheckedWorkerInputs(checkedInputsText, compileAssetsText, source, dealui);
+  const assets = JSON.parse(assetsText);
+  assert.equal(assets.modules['embedding.policy'], policy.sourceText);
+  assert.equal(assets.sourceFiles['embedding.policy'], 'embedding/policy.deal');
+  assert.deepEqual(assets.importTargets['experience.deal'],
+    { 'embedding/policy': 'embedding/policy.deal' });
+  assert.deepEqual(assets.importTargets['embedding/policy.deal'], {});
+  const result = run(assetsText, source);
+  assert.equal(result.stage, 'checked-artifacts', JSON.stringify(result));
+  assert.deepEqual(result.compilerFacts.imports, ['embedding/policy']);
+  const artifact = result.artifacts.find(module => module.modulePath === 'embedding.policy');
+  assert.ok(artifact, 'missing compiled embedding/policy.js artifact');
+  assert.equal(artifact.sourcePath, 'embedding/policy.js');
+  const { entry } = checkedArtifacts(result);
+  const initial = entry.bridgeInitialState.$f();
+  assert.equal(entry.nextState.$f(initial, entry.checkAction_0.$f()).value, 1);
 });
 
 test('bounded helper resolves an ordinary direct framework import', () => {
@@ -283,6 +327,34 @@ test('bounded helper refuses unsupported identity, layout and import selections'
   const duplicate = JSON.parse(checkedInputsText);
   duplicate.externals['host/duplicate'] = { ...duplicate.externals['embedding/graphics'] };
   assert.throws(() => build(JSON.stringify(duplicate)), /Unsupported checked declaration file/);
+
+  const missingImplementation = JSON.parse(checkedInputsText);
+  missingImplementation.implementations = {};
+  assert.throws(() => build(JSON.stringify(missingImplementation)),
+    /Missing checked implementation closure/);
+
+  const extraImplementationField = JSON.parse(checkedInputsText);
+  extraImplementationField.implementations['embedding.policy'].extra = 1;
+  assert.throws(() => build(JSON.stringify(extraImplementationField)),
+    /Unsupported field inventory/);
+
+  const wrongImplementationIdentity = JSON.parse(checkedInputsText);
+  wrongImplementationIdentity.implementations['embedding/policy'] =
+    wrongImplementationIdentity.implementations['embedding.policy'];
+  delete wrongImplementationIdentity.implementations['embedding.policy'];
+  assert.throws(() => build(JSON.stringify(wrongImplementationIdentity)),
+    /Unsupported checked implementation identity/);
+
+  const wrongImplementationFile = JSON.parse(checkedInputsText);
+  wrongImplementationFile.implementations['embedding.policy'].file = 'embedding/policy.d.deal';
+  assert.throws(() => build(JSON.stringify(wrongImplementationFile)),
+    /Unsupported checked implementation file/);
+
+  const duplicateImplementationFile = JSON.parse(checkedInputsText);
+  duplicateImplementationFile.implementations['embedding.policy'].file =
+    duplicateImplementationFile.externals['embedding/graphics'].file;
+  assert.throws(() => build(JSON.stringify(duplicateImplementationFile)),
+    /Unsupported checked implementation file/);
 
   const framework = JSON.parse(compileAssetsText);
   framework.framework['../escape'] = 'source';
