@@ -6,6 +6,7 @@ import { ClassDeclaration, ExportDeclaration, ImportDeclaration, ProgramNode } f
 import { ClosedModuleResolver } from './deal-compiler/checker/module-resolver';
 import { UiChecker } from './deal-compiler/dealui/checker';
 import { UiDiagnostic } from './deal-compiler/dealui/diagnostic';
+import { uiDiagnosticToV3Json } from './deal-compiler/dealui/diagnostic-json';
 import { generateUiChecked, UiGenerationSources } from './deal-compiler/dealui/generate-ui';
 import { CheckedMetadata, PackModule } from './deal-compiler/dealui/model';
 import { UiParser } from './deal-compiler/dealui/parser';
@@ -156,6 +157,34 @@ function sourceFailure(diagnostics: CompilerDiagnostic[], sources: Map<string, s
   return '{"stage":' + JSON.stringify(stage) + ',"diagnostics":' + reportJson + '}';
 }
 
+function uiSourceFailure(error: UiDiagnostic, deal: string, dealui: string): string {
+  // Only locations owned by the submitted pair can become a source report.
+  // Pack, framework and synthetic/internal locations still fail closed.
+  if (error.file !== APP_FILE && error.file !== UI_FILE) {
+    return refusal('ui-diagnostic-v3-unavailable', error.message);
+  }
+  let reportJson: string;
+  try {
+    // The strict UI producer reports locations in the submitted pair. Attach
+    // those exact bytes before projecting through the canonical v3 serializer.
+    error.withSources(new Map<string, string>([[APP_FILE, deal], [UI_FILE, dealui]]));
+    reportJson = uiDiagnosticToV3Json(error);
+    const report = objectValue(JSON.parse(reportJson) as Object, 'ui diagnostics');
+    if (report['version'] !== 3 || report['status'] !== 'rejected'
+        || !Array.isArray(report['files']) || !Array.isArray(report['diagnostics'])
+        || report['failures'] !== undefined || report['truncated'] !== undefined) {
+      return refusal('ui-diagnostic-v3-unavailable', error.message);
+    }
+  } catch (_) {
+    return refusal('ui-diagnostic-v3-unavailable', error.message);
+  }
+  const reply = '{"stage":"checked-source-rejected","diagnostics":' + reportJson + '}';
+  if (reply.length > MAX_OUTPUT_BYTES || wireByteLength(reply) > MAX_OUTPUT_BYTES) {
+    return refusal('output-bounds', 'Checked worker output exceeds limit');
+  }
+  return reply;
+}
+
 // Same reqId/resultJson fields as the existing worker. The off-thread adapter
 // still owns timings and delivery; it must opt into this handler explicitly.
 export function compileCheckedWorkerRequest(requestJson: string): string {
@@ -190,10 +219,7 @@ export function compileCheckedCandidateWire(deal: string, dealui: string, inputs
     }
     return reply;
   } catch (error) {
-    if (error instanceof UiDiagnostic) {
-      // This checkpoint's strict UI exception is NOT a v3 diagnostic document.
-      return refusal('ui-diagnostic-v3-unavailable', error.message);
-    }
+    if (error instanceof UiDiagnostic) return uiSourceFailure(error, deal, dealui);
     return refusal('checked-compile-failed', error instanceof Error ? error.message : String(error));
   }
 }

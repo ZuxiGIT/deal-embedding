@@ -43,6 +43,9 @@ for (const [checkout, repository, revision] of [
 const root = path.resolve(__dirname, '../../..');
 const read = file => fs.readFileSync(file, 'utf8');
 const { transpileSource } = require(path.join(deal, 'arkts/host-loader.cjs'));
+const { UiChecker } = require(path.join(deal, 'arkts/src/dealui/checker.ets'));
+const { DiagnosticOccurrence } = require(path.join(deal,
+  'arkts/src/diagnostics/diagnostic-occurrence.ets'));
 function load(relative) {
   const file = path.join(root, 'ohos', relative);
   const module = { exports: {} };
@@ -193,6 +196,36 @@ function refused(reply, detail, reason = 'checked-compile-failed') {
   assert.equal(Object.hasOwn(reply, 'diagnostics'), false);
 }
 
+function uiSourceRejected(reply, fileName, source, pattern) {
+  assert.equal(reply.stage, 'checked-source-rejected', JSON.stringify(reply));
+  assert.equal(reply.diagnostics.version, 3);
+  assert.equal(reply.diagnostics.status, 'rejected');
+  assert.equal(Object.hasOwn(reply.diagnostics, 'truncated'), false);
+  assert.equal(Object.hasOwn(reply.diagnostics, 'failures'), false);
+  assert.deepEqual(reply.diagnostics.files.map(file => file.file), [fileName]);
+  const revisions = [DiagnosticOccurrence.sourceRevision(fileName, source)];
+  if (fileName === 'experience.deal') {
+    const masked = UiChecker.parserSource(source);
+    if (masked !== source && masked.length === source.length) {
+      revisions.push(DiagnosticOccurrence.sourceRevision(fileName, masked));
+    }
+  }
+  assert.ok(revisions.includes(reply.diagnostics.files[0].revision), 'exact source revision');
+  assert.equal(reply.diagnostics.files[0].snapshot, 'current');
+  assert.ok(reply.diagnostics.diagnostics.length > 0);
+  for (const diagnostic of reply.diagnostics.diagnostics) {
+    if (diagnostic.severity === 'warning') continue;
+    assert.equal(diagnostic.severity, 'error');
+    assert.equal(diagnostic.responsibility, 'SOURCE_CONTRACT');
+    assert.equal(diagnostic.range.file, 0);
+    assert.equal(Object.hasOwn(diagnostic.range, 'origin'), false);
+    assert.ok(diagnostic.range.offset[0] >= 0);
+    assert.ok(diagnostic.range.offset[0] <= diagnostic.range.offset[1]);
+    assert.ok(diagnostic.range.offset[1] <= source.length);
+  }
+  if (pattern !== undefined) assert.match(JSON.stringify(reply.diagnostics), pattern);
+}
+
 function withGraphics() {
   const source = 'import * as graphics from "embedding/graphics";\n' + app + `
 export class Completed { pointer: graphics.Pointer; }
@@ -310,8 +343,9 @@ test('supplied checked compilation stages a private manifest and exact sandbox b
   }
   assert.throws(() => stageSuppliedCandidate('private', '', app, dealui, assets,
     projections, JSON.stringify(reply)), /ADMISSION_TARGET/);
-  // Source failures retain all producer occurrences, while an unavailable
-  // strict UI v3 report stays an operational refusal (not repair evidence).
+  // Source failures retain all producer occurrences. Strict UI diagnostics owned
+  // by the submitted pair project to exact-source v3 and stage as source
+  // rejections; unowned locations still fail closed as operational refusals.
   const bad = app + Array.from({ length: 36 }, (_, i) =>
     `\nfunction f${i}(): number { return missing${i}; }`).join('');
   const rejected = run(frozenInputs(bad));
@@ -323,9 +357,20 @@ test('supplied checked compilation stages a private manifest and exact sandbox b
   assert.equal(checkerReply.candidateId, '');
   assert.deepEqual(JSON.parse(checkerReply.diagnostics), rejected.diagnostics);
   const invalidView = dealui.replace('state.value', 'state.missing');
-  const refused = run(frozenInputs(), invalidView);
-  assert.throws(() => stageSuppliedCandidate('private-refused', 'screen', app, invalidView, assets,
-    projections, JSON.stringify(refused)), /ui-diagnostic-v3-unavailable/);
+  assert.notEqual(invalidView, dealui);
+  const uiRejected = run(frozenInputs(), invalidView);
+  uiSourceRejected(uiRejected, 'experience.dealui', invalidView, /missing/);
+  const uiRejection = stageSuppliedCandidate('private-ui-rejected', 'screen', app, invalidView,
+    assets, projections, JSON.stringify(uiRejected));
+  assert.equal(uiRejection.candidate, null);
+  assert.deepEqual(JSON.parse(uiRejection.checkerReplyJson), { accepted: false,
+    candidateId: '', diagnostics: JSON.stringify(uiRejected.diagnostics) });
+  const badPack = frozenInputs();
+  badPack.pack = 'export class Broken { value: number';
+  const unowned = run(badPack);
+  refused(unowned, /Expected identifier/, 'ui-diagnostic-v3-unavailable');
+  assert.throws(() => stageSuppliedCandidate('private-unowned', 'screen', app, dealui, assets,
+    projections, JSON.stringify(unowned)), /ui-diagnostic-v3-unavailable/);
 });
 
 function numericSessionFixture() {
@@ -641,11 +686,14 @@ export function back(state: AppState, action: Back): AppState { return state; }
     const expected = jvmFacts(t, input, view, true);
     assert.equal(expected === null, valid, name);
     const reply = run(input, view);
-    assert.equal(reply.stage, valid ? 'checked-artifacts' : 'checked-refused', name);
+    const expectedStage = valid ? 'checked-artifacts'
+      : (name === 'omitted optional field' ? 'checked-source-rejected' : 'checked-refused');
+    assert.equal(reply.stage, expectedStage, name);
     // JVM allows omission of an optional action field; this pinned native UI
-    // checker requires exact field names and refuses before building that graph.
+    // checker requires exact field names and rejects it as an owned view range.
     if (name === 'omitted optional field') {
-      refused(reply, /Arguments must exactly match declared names/, 'ui-diagnostic-v3-unavailable');
+      uiSourceRejected(reply, 'experience.dealui', view,
+        /Arguments must exactly match declared names/);
       continue;
     }
     if (!valid) assert.equal(reply.reason, 'payload-unconsumed', name + ': ' + reply.detail);
@@ -729,8 +777,9 @@ export function failed(state: State, action: Failed): State {return {n: 99};}
     const reply = run(input, view);
     if (name === 'failure without command') {
       // Pinned native generator requires EffectCommand even for a lone failure
-      // mapper, unlike the JVM. Preserve the original earlier UI refusal.
-      refused(reply, /EffectCommand must be declared by the application/, 'ui-diagnostic-v3-unavailable');
+      // mapper, unlike the JVM. It is an owned application diagnostic.
+      uiSourceRejected(reply, 'experience.deal', source,
+        /EffectCommand must be declared by the application/);
     } else {
       refused(reply, /^This session host does not yet support effect policies or failure mappers$/, 'unsupported-effect-handlers');
     }
@@ -803,7 +852,8 @@ test('rejects mismatched application/declaration identities and missing or surpl
   input.entryDeclarationSpecifiers['contracts/graphics.d.deal'] = 'host/other';
   refused(run(input), /Entry declaration provider mismatch/);
   input.entryDeclarationSpecifiers = {};
-  refused(run(input, effectView), /Missing nominal declaration/, 'ui-diagnostic-v3-unavailable');
+  uiSourceRejected(run(input, effectView), 'experience.deal', input.modules.experience,
+    /Missing nominal declaration/);
   input.importTargets['experience.deal']['embedding/graphics'] = 'ui/core.deal';
   refused(run(input), /Import provider mismatch/);
   input.importTargets['experience.deal']['embedding/graphics'] = 'contracts/graphics.d.deal';
@@ -826,7 +876,7 @@ test('no registry-only fallback or generated-entry dependency', () => {
   refused(run(legacyAssets, dealui, app), /Expected object: modules/);
 });
 
-test('preserves full source v3 diagnostics and refuses a strict UI error without v3', () => {
+test('preserves full source v3 diagnostics and projects strict UI errors with exact source', () => {
   const bad = app + Array.from({ length: 36 }, (_, i) =>
     `\nfunction f${i}(): number { return missing${i}; }`).join('');
   const reply = run(frozenInputs(bad));
@@ -836,12 +886,17 @@ test('preserves full source v3 diagnostics and refuses a strict UI error without
   assert.ok(reply.diagnostics.diagnostics.length >= 36);
   assert.equal(Object.hasOwn(reply.diagnostics, 'truncated'), false);
   assert.equal(Object.hasOwn(reply, 'artifacts'), false);
+  assert.equal(reply.diagnostics.files.length, 1);
+  assert.equal(reply.diagnostics.files[0].file, 'experience.deal');
+  assert.equal(reply.diagnostics.files[0].revision,
+    DiagnosticOccurrence.sourceRevision('experience.deal', bad));
   for (const diag of reply.diagnostics.diagnostics) {
     assert.equal(reply.diagnostics.files[diag.range.file].file, 'experience.deal');
     assert.ok(diag.responsibility);
   }
-  refused(run(frozenInputs(), dealui.replace('state.value', 'state.missing')),
-    /missing/, 'ui-diagnostic-v3-unavailable');
+  const invalidView = dealui.replace('state.value', 'state.missing');
+  assert.notEqual(invalidView, dealui);
+  uiSourceRejected(run(frozenInputs(), invalidView), 'experience.dealui', invalidView, /missing/);
 });
 
 test('bounds and invalid outer ids fail before compilation', () => {

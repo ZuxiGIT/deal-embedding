@@ -4,6 +4,8 @@
 // Experience, or decides admission. Never send this reply to the public lane.
 import { wireByteLength } from './CompileWorkerWire';
 import { rendererContractScript } from './Protocol';
+import { UiChecker } from './deal-compiler/dealui/checker';
+import { DiagnosticOccurrence } from './deal-compiler/diagnostics/diagnostic-occurrence';
 
 const MAX_RESULT_BYTES: number = 8388608;
 const ENTRY_JS: string = 'experience_entry.js';
@@ -75,10 +77,29 @@ function texts(value: Object | null, label: string): string[] {
   return result;
 }
 
+function submittedSource(file: string, deal: string, dealui: string): string | null {
+  if (file === 'experience.deal') return deal;
+  if (file === 'experience.dealui') return dealui;
+  return null;
+}
+
+// The canonical checked project compiler sees the directive-masked DEAL source
+// (masking preserves UTF-16 length and line/column positions). Accept the
+// revision of either exact submitted form for the application file.
+function sourceRevisionMatches(file: string, revision: string, source: string): boolean {
+  if (revision === DiagnosticOccurrence.sourceRevision(file, source)) return true;
+  if (file !== 'experience.deal') return false;
+  const masked = UiChecker.parserSource(source);
+  return masked !== source && masked.length === source.length
+    && revision === DiagnosticOccurrence.sourceRevision(file, masked);
+}
+
 // Preserve the entire v3 report. As on Android, only source-contract errors
-// located in the submitted application (not generated entry/framework or a
-// synthetic range) can become a checker compile rejection. No prefix blame.
-function sourceRejection(report: Record<string, Object | null>, deal: string): boolean {
+// located in the submitted application or view (not generated entry, framework,
+// internal or a synthetic range) for the exact submitted bytes can become a
+// checker compile rejection. No prefix blame.
+function sourceRejection(report: Record<string, Object | null>, deal: string, dealui: string): boolean {
+  if (report['failures'] !== undefined) return false;
   const files = report['files'] as Object[];
   const diagnostics = report['diagnostics'] as Object[];
   let hasError: boolean = false;
@@ -91,7 +112,11 @@ function sourceRejection(report: Record<string, Object | null>, deal: string): b
     if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= files.length
         || location['origin'] !== undefined) return false;
     const file = record(files[index], 'diagnostic file');
-    if (file['file'] !== 'experience.deal' || typeof file['revision'] !== 'string'
+    const name = file['file'];
+    if (typeof name !== 'string') return false;
+    const source = submittedSource(name, deal, dealui);
+    if (source === null || typeof file['revision'] !== 'string'
+        || !sourceRevisionMatches(name, file['revision'] as string, source)
         || (file['snapshot'] !== 'candidate' && file['snapshot'] !== 'current')) return false;
     const offset = location['offset'];
     if (!Array.isArray(offset) || offset.length !== 2) return false;
@@ -99,7 +124,7 @@ function sourceRejection(report: Record<string, Object | null>, deal: string): b
     const start = coordinates[0];
     const end = coordinates[1];
     if (typeof start !== 'number' || typeof end !== 'number' || !Number.isInteger(start)
-        || !Number.isInteger(end) || start < 0 || end < start || end > deal.length) return false;
+        || !Number.isInteger(end) || start < 0 || end < start || end > source.length) return false;
     hasError = true;
   }
   return hasError;
@@ -173,7 +198,7 @@ export function stageSuppliedCandidate(candidateId: string, target: string, deal
   }
   if (stage !== 'checked-artifacts') {
     if ((stage === 'checked-source-rejected' || stage === 'checked-project-rejected')
-        && report['status'] === 'rejected' && sourceRejection(report, deal)) {
+        && report['status'] === 'rejected' && sourceRejection(report, deal, dealui)) {
       return new CheckedStageResult(null, JSON.stringify({accepted: false, candidateId: '', diagnostics: diagnostics}));
     }
     throw new CheckedStageFailure('Checked compiler did not produce artifacts', diagnostics);
